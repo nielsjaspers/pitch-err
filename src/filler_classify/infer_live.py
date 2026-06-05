@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .audio_receiver import PCMStreamBuffer, udp_pcm_packets
+from .config import DEFAULT_HOP_SECONDS, SAMPLE_RATE, WINDOW_SECONDS
+from .events import Prediction, predictions_to_events
+from .features import log_mel_spectrogram, pad_or_trim
+from .feedback_client import FeedbackClient
+from .model import import_torch, load_labels
+from .vad import detect_long_silence
+
+
+def run_live(
+    model_path: Path,
+    *,
+    listen_host: str,
+    listen_port: int,
+    feedback_url: str | None,
+    hop_seconds: float = DEFAULT_HOP_SECONDS,
+) -> None:
+    torch = import_torch()
+    labels = load_labels(model_path)
+    model = torch.jit.load(str(model_path))
+    model.eval()
+    feedback = FeedbackClient(feedback_url)
+    buffer = PCMStreamBuffer(sample_rate=SAMPLE_RATE)
+    window_samples = int(round(WINDOW_SECONDS * SAMPLE_RATE))
+    hop_samples = int(round(hop_seconds * SAMPLE_RATE))
+    samples_since_prediction = 0
+    stream_start = time.monotonic()
+
+    for packet in udp_pcm_packets(listen_host, listen_port):
+        buffer.append_pcm16(packet)
+        samples_since_prediction += len(packet) // 2
+        if samples_since_prediction < hop_samples:
+            continue
+        samples_since_prediction = 0
+
+        chunk = buffer.latest(window_samples)
+        if chunk is None:
+            continue
+
+        timestamp = time.monotonic() - stream_start
+        feature = log_mel_spectrogram(pad_or_trim(chunk), sample_rate=SAMPLE_RATE)
+        with torch.no_grad():
+            x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
+            probabilities = torch.softmax(model(x), dim=1).cpu().numpy()[0]
+        index = int(np.argmax(probabilities))
+        prediction = Prediction(timestamp_seconds=timestamp, label=labels[index], confidence=float(probabilities[index]))
+        events = predictions_to_events([prediction], cooldown_seconds=0.0)
+        events.extend(
+            event for event in detect_long_silence(chunk, min_duration_seconds=1.0) if event.end_seconds - event.start_seconds >= 1.0
+        )
+        print(json.dumps({"prediction": prediction.__dict__, "events": [event.__dict__ for event in events]}), flush=True)
+        for event in events:
+            feedback.send(event.label, confidence=getattr(event, "confidence", None), timestamp_seconds=getattr(event, "timestamp_seconds", None))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run live UDP PCM inference.")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--listen-host", default="0.0.0.0")
+    parser.add_argument("--listen-port", type=int, default=5005)
+    parser.add_argument("--feedback-url")
+    parser.add_argument("--hop-seconds", type=float, default=DEFAULT_HOP_SECONDS)
+    args = parser.parse_args(argv)
+    run_live(
+        args.model,
+        listen_host=args.listen_host,
+        listen_port=args.listen_port,
+        feedback_url=args.feedback_url,
+        hop_seconds=args.hop_seconds,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

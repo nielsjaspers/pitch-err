@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+from .config import DEFAULT_HOP_SECONDS, SAMPLE_RATE, WINDOW_SECONDS
+from .events import Prediction, predictions_to_events
+from .features import load_wav_mono, log_mel_spectrogram, pad_or_trim
+from .model import import_torch, load_labels
+from .vad import detect_long_silence
+
+
+def classify_windows(model_path: Path, wav_path: Path, *, hop_seconds: float = DEFAULT_HOP_SECONDS) -> list[Prediction]:
+    torch = import_torch()
+    labels = load_labels(model_path)
+    model = torch.jit.load(str(model_path))
+    model.eval()
+    audio, sample_rate = load_wav_mono(wav_path)
+    window_size = int(round(WINDOW_SECONDS * sample_rate))
+    hop_size = int(round(hop_seconds * sample_rate))
+    predictions: list[Prediction] = []
+
+    with torch.no_grad():
+        for start in range(0, max(len(audio) - window_size + 1, 1), hop_size):
+            chunk = pad_or_trim(audio[start : start + window_size], sample_rate=sample_rate)
+            feature = log_mel_spectrogram(chunk, sample_rate=sample_rate)
+            x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
+            probabilities = torch.softmax(model(x), dim=1).cpu().numpy()[0]
+            index = int(np.argmax(probabilities))
+            predictions.append(
+                Prediction(
+                    timestamp_seconds=start / sample_rate,
+                    label=labels[index],
+                    confidence=float(probabilities[index]),
+                )
+            )
+    return predictions
+
+
+def infer_file(model_path: Path, wav_path: Path, *, hop_seconds: float = DEFAULT_HOP_SECONDS) -> dict[str, object]:
+    predictions = classify_windows(model_path, wav_path, hop_seconds=hop_seconds)
+    audio, sample_rate = load_wav_mono(wav_path)
+    filler_events = predictions_to_events(predictions)
+    silence_events = detect_long_silence(audio, sample_rate=sample_rate)
+    return {
+        "wav": str(wav_path),
+        "predictions": [prediction.__dict__ for prediction in predictions],
+        "events": [event.__dict__ for event in filler_events] + [event.__dict__ for event in silence_events],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run file inference on a WAV file.")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--wav", type=Path, required=True)
+    parser.add_argument("--hop-seconds", type=float, default=DEFAULT_HOP_SECONDS)
+    args = parser.parse_args(argv)
+    print(json.dumps(infer_file(args.model, args.wav, hop_seconds=args.hop_seconds), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

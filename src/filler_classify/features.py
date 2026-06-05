@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import wave
+from pathlib import Path
+
+import numpy as np
+
+from .config import SAMPLE_RATE, WINDOW_SECONDS
+
+
+def load_wav_mono(path: Path, *, target_rate: int = SAMPLE_RATE) -> tuple[np.ndarray, int]:
+    with wave.open(str(path), "rb") as handle:
+        channels = handle.getnchannels()
+        source_rate = handle.getframerate()
+        sample_width = handle.getsampwidth()
+        frames = handle.readframes(handle.getnframes())
+
+    if sample_width == 2:
+        audio = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif sample_width == 4:
+        audio = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
+
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+
+    if source_rate != target_rate:
+        audio = resample_linear(audio, source_rate, target_rate)
+    return audio.astype(np.float32, copy=False), target_rate
+
+
+def resample_linear(audio: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+    if source_rate == target_rate or len(audio) == 0:
+        return audio.astype(np.float32, copy=False)
+    duration = len(audio) / source_rate
+    source_times = np.linspace(0.0, duration, num=len(audio), endpoint=False)
+    target_length = int(round(duration * target_rate))
+    target_times = np.linspace(0.0, duration, num=target_length, endpoint=False)
+    return np.interp(target_times, source_times, audio).astype(np.float32)
+
+
+def pad_or_trim(audio: np.ndarray, *, seconds: float = WINDOW_SECONDS, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    target = int(round(seconds * sample_rate))
+    if len(audio) == target:
+        return audio.astype(np.float32, copy=False)
+    if len(audio) > target:
+        return audio[:target].astype(np.float32, copy=False)
+    out = np.zeros(target, dtype=np.float32)
+    out[: len(audio)] = audio
+    return out
+
+
+def _hz_to_mel(hz: np.ndarray) -> np.ndarray:
+    return 2595.0 * np.log10(1.0 + hz / 700.0)
+
+
+def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def mel_filterbank(
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    n_fft: int = 400,
+    n_mels: int = 64,
+    f_min: float = 20.0,
+    f_max: float | None = None,
+) -> np.ndarray:
+    f_max = f_max or sample_rate / 2
+    mel_points = np.linspace(_hz_to_mel(np.array([f_min]))[0], _hz_to_mel(np.array([f_max]))[0], n_mels + 2)
+    hz_points = _mel_to_hz(mel_points)
+    bins = np.floor((n_fft + 1) * hz_points / sample_rate).astype(int)
+
+    filters = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+    for mel_index in range(1, n_mels + 1):
+        left, center, right = bins[mel_index - 1], bins[mel_index], bins[mel_index + 1]
+        if center == left:
+            center += 1
+        if right == center:
+            right += 1
+        for bin_index in range(left, center):
+            filters[mel_index - 1, bin_index] = (bin_index - left) / (center - left)
+        for bin_index in range(center, right):
+            if bin_index < filters.shape[1]:
+                filters[mel_index - 1, bin_index] = (right - bin_index) / (right - center)
+    return filters
+
+
+def log_mel_spectrogram(
+    audio: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    n_fft: int = 400,
+    hop_length: int = 160,
+    n_mels: int = 64,
+) -> np.ndarray:
+    audio = pad_or_trim(audio, sample_rate=sample_rate)
+    if len(audio) < n_fft:
+        audio = pad_or_trim(audio, seconds=n_fft / sample_rate, sample_rate=sample_rate)
+
+    frame_count = 1 + (len(audio) - n_fft) // hop_length
+    shape = (frame_count, n_fft)
+    strides = (audio.strides[0] * hop_length, audio.strides[0])
+    frames = np.lib.stride_tricks.as_strided(audio, shape=shape, strides=strides).copy()
+    frames *= np.hanning(n_fft).astype(np.float32)
+    spectrum = np.fft.rfft(frames, n=n_fft)
+    power = (np.abs(spectrum) ** 2).astype(np.float32)
+    mel = power @ mel_filterbank(sample_rate=sample_rate, n_fft=n_fft, n_mels=n_mels).T
+    return np.log1p(mel).T.astype(np.float32)
+
+
+def features_for_file(path: Path) -> np.ndarray:
+    audio, sample_rate = load_wav_mono(path)
+    return log_mel_spectrogram(audio, sample_rate=sample_rate)
