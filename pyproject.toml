@@ -1,0 +1,37 @@
+[project]
+name = "filler-classify"
+version = "0.1.0"
+description = "PodcastFillers acoustic filler detector for file and Raspberry Pi live inference."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+train = [
+  "torch>=2.2",
+  "scikit-learn>=1.4",
+]
+dev = [
+  "pytest>=8",
+]
+
+[project.scripts]
+filler-manifest = "filler_classify.dataset:main"
+filler-train = "filler_classify.train:main"
+filler-evaluate = "filler_classify.evaluate:main"
+filler-infer-file = "filler_classify.infer_file:main"
+filler-infer-live = "filler_classify.infer_live:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
