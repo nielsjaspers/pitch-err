@@ -10,17 +10,31 @@ import numpy as np
 
 from .config import LABEL_TO_INDEX
 from .dataset import read_manifest
+from .events import DEFAULT_FILLER_THRESHOLD, prediction_from_probabilities
 from .features import features_for_file
-from .metrics import classification_metrics
+from .metrics import class_metric, classification_metrics
 from .model import import_torch, load_labels
 
 
-def _predict(model, feature: np.ndarray) -> int:
+def _predict(
+    model,
+    feature: np.ndarray,
+    labels: list[str],
+    *,
+    filler_threshold: float,
+) -> int:
     torch = import_torch()
     with torch.no_grad():
         x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
         logits = model(x)
-        return int(torch.argmax(logits, dim=1).item())
+        probabilities = torch.softmax(logits, dim=1).cpu().numpy()[0]
+    prediction = prediction_from_probabilities(
+        timestamp_seconds=0.0,
+        labels=labels,
+        probabilities=probabilities,
+        filler_threshold=filler_threshold,
+    )
+    return labels.index(prediction.label)
 
 
 def evaluate(
@@ -30,6 +44,7 @@ def evaluate(
     *,
     split: str = "test",
     limit: int | None = None,
+    filler_threshold: float = DEFAULT_FILLER_THRESHOLD,
 ) -> None:
     torch = import_torch()
     labels = load_labels(model_path)
@@ -45,12 +60,18 @@ def evaluate(
     confusion = np.zeros((len(labels), len(labels)), dtype=np.int64)
     for row in rows:
         true_index = LABEL_TO_INDEX[row.target_label]
-        pred_index = _predict(model, features_for_file(Path(row.clip_path)))
+        pred_index = _predict(
+            model,
+            features_for_file(Path(row.clip_path)),
+            labels,
+            filler_threshold=filler_threshold,
+        )
         confusion[true_index, pred_index] += 1
 
     metrics = classification_metrics(confusion, labels)
     metrics["split"] = split
     metrics["rows"] = len(rows)
+    metrics["filler_threshold"] = filler_threshold
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / f"{split}_metrics.json").write_text(
@@ -68,7 +89,14 @@ def evaluate(
     )
     print(
         json.dumps(
-            {"accuracy": metrics["accuracy"], "predictions": dict(prediction_counts)},
+            {
+                "accuracy": metrics["accuracy"],
+                "filler_precision": class_metric(metrics, "filler", "precision"),
+                "filler_recall": class_metric(metrics, "filler", "recall"),
+                "filler_f1": class_metric(metrics, "filler", "f1"),
+                "filler_threshold": filler_threshold,
+                "predictions": dict(prediction_counts),
+            },
             indent=2,
         )
     )
@@ -81,8 +109,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--output-dir", type=Path, default=Path("reports/metrics"))
+    parser.add_argument("--filler-threshold", type=float, default=DEFAULT_FILLER_THRESHOLD)
     args = parser.parse_args(argv)
-    evaluate(args.manifest, args.model, args.output_dir, split=args.split, limit=args.limit)
+    evaluate(
+        args.manifest,
+        args.model,
+        args.output_dir,
+        split=args.split,
+        limit=args.limit,
+        filler_threshold=args.filler_threshold,
+    )
     return 0
 
 

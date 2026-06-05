@@ -5,16 +5,15 @@ import json
 import time
 from pathlib import Path
 
-import numpy as np
-
 from .audio_receiver import PCMStreamBuffer, udp_pcm_packets
 from .config import DEFAULT_HOP_SECONDS, SAMPLE_RATE, WINDOW_SECONDS
 from .events import (
+    DEFAULT_FILLER_THRESHOLD,
     DEFAULT_FILLER_COOLDOWN_SECONDS,
     DEFAULT_SILENCE_MIN_SECONDS,
     DEFAULT_SILENCE_REPEAT_SECONDS,
     LiveEventState,
-    Prediction,
+    prediction_from_probabilities,
 )
 from .features import log_mel_spectrogram, pad_or_trim
 from .feedback_client import FeedbackClient
@@ -29,6 +28,7 @@ def run_live(
     listen_port: int,
     feedback_url: str | None,
     hop_seconds: float = DEFAULT_HOP_SECONDS,
+    filler_threshold: float = DEFAULT_FILLER_THRESHOLD,
     filler_cooldown_seconds: float = DEFAULT_FILLER_COOLDOWN_SECONDS,
     silence_min_duration_seconds: float = DEFAULT_SILENCE_MIN_SECONDS,
     silence_repeat_seconds: float = DEFAULT_SILENCE_REPEAT_SECONDS,
@@ -44,6 +44,7 @@ def run_live(
     samples_since_prediction = 0
     stream_start = time.monotonic()
     event_state = LiveEventState(
+        filler_threshold=filler_threshold,
         filler_cooldown_seconds=filler_cooldown_seconds,
         silence_min_duration_seconds=silence_min_duration_seconds,
         silence_repeat_seconds=silence_repeat_seconds,
@@ -65,11 +66,11 @@ def run_live(
         with torch.no_grad():
             x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
             probabilities = torch.softmax(model(x), dim=1).cpu().numpy()[0]
-        index = int(np.argmax(probabilities))
-        prediction = Prediction(
+        prediction = prediction_from_probabilities(
             timestamp_seconds=timestamp,
-            label=labels[index],
-            confidence=float(probabilities[index]),
+            labels=labels,
+            probabilities=probabilities,
+            filler_threshold=filler_threshold,
         )
         events = event_state.events_for_window(
             prediction,
@@ -97,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--listen-port", type=int, default=5005)
     parser.add_argument("--feedback-url")
     parser.add_argument("--hop-seconds", type=float, default=DEFAULT_HOP_SECONDS)
+    parser.add_argument("--filler-threshold", type=float, default=DEFAULT_FILLER_THRESHOLD)
     parser.add_argument(
         "--filler-cooldown-seconds",
         type=float,
@@ -119,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         listen_port=args.listen_port,
         feedback_url=args.feedback_url,
         hop_seconds=args.hop_seconds,
+        filler_threshold=args.filler_threshold,
         filler_cooldown_seconds=args.filler_cooldown_seconds,
         silence_min_duration_seconds=args.silence_min_duration_seconds,
         silence_repeat_seconds=args.silence_repeat_seconds,

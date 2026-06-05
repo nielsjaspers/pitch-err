@@ -3,7 +3,12 @@ from __future__ import annotations
 import numpy as np
 
 from filler_classify.audio_receiver import PCMStreamBuffer, pcm16_bytes_to_float32
-from filler_classify.events import LiveEventState, Prediction, predictions_to_events
+from filler_classify.events import (
+    LiveEventState,
+    Prediction,
+    prediction_from_probabilities,
+    predictions_to_events,
+)
 from filler_classify.feedback_client import FeedbackClient
 
 
@@ -28,12 +33,32 @@ def test_prediction_events_use_threshold_and_cooldown() -> None:
         Prediction(1.2, "filler", 0.8),
         Prediction(2.0, "speech", 0.9),
     ]
-    events = predictions_to_events(predictions, cooldown_seconds=1.0)
+    events = predictions_to_events(predictions, filler_threshold=0.6, cooldown_seconds=1.0)
     assert [event.timestamp_seconds for event in events] == [0.0, 1.2]
 
 
+def test_low_confidence_filler_prediction_falls_back_to_non_filler() -> None:
+    labels = ["filler", "speech", "noise"]
+
+    below_default = prediction_from_probabilities(
+        timestamp_seconds=0.0,
+        labels=labels,
+        probabilities=[0.59, 0.4, 0.01],
+    )
+    at_default = prediction_from_probabilities(
+        timestamp_seconds=0.0,
+        labels=labels,
+        probabilities=[0.6, 0.39, 0.01],
+    )
+
+    assert below_default.label == "speech"
+    assert below_default.confidence == 0.4
+    assert at_default.label == "filler"
+    assert at_default.confidence == 0.6
+
+
 def test_live_event_state_keeps_filler_cooldown_between_windows() -> None:
-    state = LiveEventState(filler_cooldown_seconds=1.0)
+    state = LiveEventState(filler_threshold=0.6, filler_cooldown_seconds=1.0)
 
     first = state.events_for_window(Prediction(0.0, "filler", 0.9), is_silent_window=False)
     suppressed = state.events_for_window(Prediction(0.5, "filler", 0.9), is_silent_window=False)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 DEFAULT_FILLER_THRESHOLD = 0.6
@@ -21,6 +22,30 @@ class RuntimeEvent:
     timestamp_seconds: float
     label: str
     confidence: float
+
+
+def prediction_from_probabilities(
+    *,
+    timestamp_seconds: float,
+    labels: Sequence[str],
+    probabilities: Sequence[float],
+    filler_threshold: float = DEFAULT_FILLER_THRESHOLD,
+) -> Prediction:
+    probabilities = [float(probability) for probability in probabilities]
+    if len(labels) != len(probabilities):
+        raise ValueError("Labels and probabilities must have the same length.")
+
+    best_index = max(range(len(probabilities)), key=lambda index: probabilities[index])
+    if labels[best_index] == "filler" and probabilities[best_index] < filler_threshold:
+        non_filler_indices = [index for index, label in enumerate(labels) if label != "filler"]
+        if non_filler_indices:
+            best_index = max(non_filler_indices, key=lambda index: probabilities[index])
+
+    return Prediction(
+        timestamp_seconds=timestamp_seconds,
+        label=labels[best_index],
+        confidence=probabilities[best_index],
+    )
 
 
 def predictions_to_events(
