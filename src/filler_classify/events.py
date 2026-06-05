@@ -2,6 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+DEFAULT_FILLER_THRESHOLD = 0.6
+DEFAULT_FILLER_COOLDOWN_SECONDS = 1.0
+DEFAULT_SILENCE_MIN_SECONDS = 1.0
+DEFAULT_SILENCE_REPEAT_SECONDS = 3.0
+SECONDS_EPSILON = 1e-9
+
 
 @dataclass(frozen=True)
 class Prediction:
@@ -20,8 +26,8 @@ class RuntimeEvent:
 def predictions_to_events(
     predictions: list[Prediction],
     *,
-    filler_threshold: float = 0.6,
-    cooldown_seconds: float = 1.0,
+    filler_threshold: float = DEFAULT_FILLER_THRESHOLD,
+    cooldown_seconds: float = DEFAULT_FILLER_COOLDOWN_SECONDS,
 ) -> list[RuntimeEvent]:
     events: list[RuntimeEvent] = []
     last_filler_at = -1_000_000.0
@@ -39,3 +45,75 @@ def predictions_to_events(
         )
         last_filler_at = prediction.timestamp_seconds
     return events
+
+
+@dataclass
+class LiveEventState:
+    filler_threshold: float = DEFAULT_FILLER_THRESHOLD
+    filler_cooldown_seconds: float = DEFAULT_FILLER_COOLDOWN_SECONDS
+    silence_min_duration_seconds: float = DEFAULT_SILENCE_MIN_SECONDS
+    silence_repeat_seconds: float = DEFAULT_SILENCE_REPEAT_SECONDS
+    last_filler_at: float | None = None
+    silent_since: float | None = None
+    last_silence_event_at: float | None = None
+
+    def events_for_window(
+        self,
+        prediction: Prediction,
+        *,
+        is_silent_window: bool,
+        window_start_seconds: float | None = None,
+    ) -> list[RuntimeEvent]:
+        events: list[RuntimeEvent] = []
+        if self._should_emit_filler(prediction):
+            events.append(
+                RuntimeEvent(
+                    timestamp_seconds=prediction.timestamp_seconds,
+                    label="filler",
+                    confidence=prediction.confidence,
+                )
+            )
+            self.last_filler_at = prediction.timestamp_seconds
+
+        if not is_silent_window:
+            self.silent_since = None
+            self.last_silence_event_at = None
+            return events
+
+        if self.silent_since is None:
+            self.silent_since = (
+                prediction.timestamp_seconds
+                if window_start_seconds is None
+                else window_start_seconds
+            )
+
+        silence_duration = prediction.timestamp_seconds - self.silent_since
+        if silence_duration + SECONDS_EPSILON < self.silence_min_duration_seconds:
+            return events
+
+        if (
+            self.last_silence_event_at is not None
+            and prediction.timestamp_seconds - self.last_silence_event_at + SECONDS_EPSILON
+            < self.silence_repeat_seconds
+        ):
+            return events
+
+        events.append(
+            RuntimeEvent(
+                timestamp_seconds=prediction.timestamp_seconds,
+                label="silence_long",
+                confidence=1.0,
+            )
+        )
+        self.last_silence_event_at = prediction.timestamp_seconds
+        return events
+
+    def _should_emit_filler(self, prediction: Prediction) -> bool:
+        if prediction.label != "filler" or prediction.confidence < self.filler_threshold:
+            return False
+        if self.last_filler_at is None:
+            return True
+        return (
+            prediction.timestamp_seconds - self.last_filler_at + SECONDS_EPSILON
+            >= self.filler_cooldown_seconds
+        )

@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from filler_classify.audio_receiver import PCMStreamBuffer, pcm16_bytes_to_float32
-from filler_classify.events import Prediction, predictions_to_events
+from filler_classify.events import LiveEventState, Prediction, predictions_to_events
 from filler_classify.feedback_client import FeedbackClient
 
 
@@ -30,6 +30,55 @@ def test_prediction_events_use_threshold_and_cooldown() -> None:
     ]
     events = predictions_to_events(predictions, cooldown_seconds=1.0)
     assert [event.timestamp_seconds for event in events] == [0.0, 1.2]
+
+
+def test_live_event_state_keeps_filler_cooldown_between_windows() -> None:
+    state = LiveEventState(filler_cooldown_seconds=1.0)
+
+    first = state.events_for_window(Prediction(0.0, "filler", 0.9), is_silent_window=False)
+    suppressed = state.events_for_window(Prediction(0.5, "filler", 0.9), is_silent_window=False)
+    cooled_down = state.events_for_window(Prediction(1.0, "filler", 0.9), is_silent_window=False)
+    below_threshold = state.events_for_window(
+        Prediction(2.0, "filler", 0.5),
+        is_silent_window=False,
+    )
+
+    assert [event.timestamp_seconds for event in first] == [0.0]
+    assert suppressed == []
+    assert [event.timestamp_seconds for event in cooled_down] == [1.0]
+    assert below_threshold == []
+
+
+def test_live_event_state_repeats_long_silence_at_controlled_interval() -> None:
+    state = LiveEventState(silence_min_duration_seconds=1.0, silence_repeat_seconds=2.0)
+
+    first = state.events_for_window(
+        Prediction(1.0, "speech", 0.9),
+        is_silent_window=True,
+        window_start_seconds=0.0,
+    )
+    suppressed = state.events_for_window(
+        Prediction(1.5, "speech", 0.9),
+        is_silent_window=True,
+        window_start_seconds=0.5,
+    )
+    repeated = state.events_for_window(
+        Prediction(3.0, "speech", 0.9),
+        is_silent_window=True,
+        window_start_seconds=2.0,
+    )
+    reset = state.events_for_window(Prediction(3.5, "speech", 0.9), is_silent_window=False)
+    after_reset = state.events_for_window(
+        Prediction(4.6, "speech", 0.9),
+        is_silent_window=True,
+        window_start_seconds=3.6,
+    )
+
+    assert [event.label for event in first] == ["silence_long"]
+    assert suppressed == []
+    assert [event.timestamp_seconds for event in repeated] == [3.0]
+    assert reset == []
+    assert [event.timestamp_seconds for event in after_reset] == [4.6]
 
 
 def test_feedback_client_mock_records_buzzable_events() -> None:
