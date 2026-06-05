@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import random
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from .config import LABEL_TO_INDEX, TARGET_LABELS
 from .dataset import ManifestRow, read_manifest
 from .features import features_for_file
+from .metrics import class_metric, classification_metrics
 from .model import build_cnn, import_torch, save_label_sidecar
 
 
@@ -32,6 +35,38 @@ def _batch(items):
     return torch.tensor(np.stack(xs), dtype=torch.float32), torch.tensor(ys, dtype=torch.long)
 
 
+def _validation_metrics(model: Any, rows: list[ManifestRow]) -> dict[str, Any]:
+    torch = import_torch()
+    confusion = np.zeros((len(TARGET_LABELS), len(TARGET_LABELS)), dtype=np.int64)
+    model.eval()
+    with torch.no_grad():
+        for row in rows:
+            true_index = LABEL_TO_INDEX[row.target_label]
+            feature = features_for_file(Path(row.clip_path))
+            x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
+            logits = model(x)
+            pred_index = int(torch.argmax(logits, dim=1).item())
+            confusion[true_index, pred_index] += 1
+
+    metrics = classification_metrics(confusion, TARGET_LABELS)
+    metrics["rows"] = len(rows)
+    return metrics
+
+
+def _is_better_validation_score(
+    candidate_metrics: dict[str, Any],
+    best_metrics: dict[str, Any] | None,
+) -> bool:
+    if best_metrics is None:
+        return True
+
+    candidate_filler_f1 = class_metric(candidate_metrics, "filler", "f1")
+    best_filler_f1 = class_metric(best_metrics, "filler", "f1")
+    if candidate_filler_f1 != best_filler_f1:
+        return candidate_filler_f1 > best_filler_f1
+    return float(candidate_metrics["accuracy"]) > float(best_metrics["accuracy"])
+
+
 def train(
     manifest_path: Path,
     output_path: Path,
@@ -47,17 +82,24 @@ def train(
     np.random.seed(seed)
     torch.manual_seed(seed)
 
-    rows = [row for row in read_manifest(manifest_path) if row.split == "train"]
+    manifest_rows = read_manifest(manifest_path)
+    rows = [row for row in manifest_rows if row.split == "train"]
+    validation_rows = [row for row in manifest_rows if row.split == "validation"]
     random.shuffle(rows)
     if limit is not None:
         rows = rows[:limit]
     if not rows:
         raise ValueError("No training rows found in manifest.")
+    if not validation_rows:
+        raise ValueError("No validation rows found in manifest.")
 
     dataset = ClipDataset(rows)
     model = build_cnn(num_classes=len(TARGET_LABELS))
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = torch.nn.CrossEntropyLoss()
+    best_state_dict: dict[str, Any] | None = None
+    best_metrics: dict[str, Any] | None = None
+    best_epoch = 0
 
     for epoch in range(epochs):
         model.train()
@@ -75,14 +117,38 @@ def train(
             optimizer.step()
             total_loss += float(loss.detach()) * len(y)
             total += len(y)
-        print(f"epoch={epoch + 1} loss={total_loss / max(total, 1):.4f}")
+
+        validation_metrics = _validation_metrics(model, validation_rows)
+        filler_precision = class_metric(validation_metrics, "filler", "precision")
+        filler_recall = class_metric(validation_metrics, "filler", "recall")
+        filler_f1 = class_metric(validation_metrics, "filler", "f1")
+        if _is_better_validation_score(validation_metrics, best_metrics):
+            best_state_dict = copy.deepcopy(model.state_dict())
+            best_metrics = validation_metrics
+            best_epoch = epoch + 1
+        print(
+            f"epoch={epoch + 1} "
+            f"loss={total_loss / max(total, 1):.4f} "
+            f"val_accuracy={validation_metrics['accuracy']:.4f} "
+            f"val_filler_precision={filler_precision:.4f} "
+            f"val_filler_recall={filler_recall:.4f} "
+            f"val_filler_f1={filler_f1:.4f}"
+        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if best_state_dict is None or best_metrics is None:
+        raise RuntimeError("Training finished without a best validation checkpoint.")
+    model.load_state_dict(best_state_dict)
     model.eval()
     example = torch.zeros(1, 1, 64, 98, dtype=torch.float32)
     traced = torch.jit.trace(model, example)
     traced.save(str(output_path))
     save_label_sidecar(output_path)
+    print(
+        f"Selected epoch {best_epoch} with "
+        f"val_filler_f1={class_metric(best_metrics, 'filler', 'f1'):.4f} "
+        f"val_accuracy={best_metrics['accuracy']:.4f}"
+    )
     print(f"Wrote TorchScript model to {output_path}")
 
 
