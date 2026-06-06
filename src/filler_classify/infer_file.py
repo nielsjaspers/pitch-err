@@ -11,7 +11,13 @@ from .events import (
     prediction_from_probabilities,
     predictions_to_events,
 )
-from .features import load_wav_mono, log_mel_spectrogram, pad_or_trim
+from .features import (
+    load_feature_normalization,
+    load_wav_mono,
+    log_mel_spectrogram,
+    normalize_feature,
+    pad_or_trim,
+)
 from .model import import_torch, load_labels
 from .vad import detect_long_silence
 
@@ -25,6 +31,7 @@ def classify_windows(
 ) -> list[Prediction]:
     torch = import_torch()
     labels = load_labels(model_path)
+    normalization = load_feature_normalization(model_path)
     model = torch.jit.load(str(model_path))
     model.eval()
     audio, sample_rate = load_wav_mono(wav_path)
@@ -35,7 +42,10 @@ def classify_windows(
     with torch.no_grad():
         for start in range(0, max(len(audio) - window_size + 1, 1), hop_size):
             chunk = pad_or_trim(audio[start : start + window_size], sample_rate=sample_rate)
-            feature = log_mel_spectrogram(chunk, sample_rate=sample_rate)
+            feature = normalize_feature(
+                log_mel_spectrogram(chunk, sample_rate=sample_rate),
+                normalization,
+            )
             x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
             probabilities = torch.softmax(model(x), dim=1).cpu().numpy()[0]
             predictions.append(

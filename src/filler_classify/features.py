@@ -1,11 +1,74 @@
 from __future__ import annotations
 
+import json
 import wave
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
 from .config import SAMPLE_RATE, WINDOW_SECONDS
+
+
+MIN_NORMALIZATION_STD = 1e-6
+
+
+@dataclass(frozen=True)
+class FeatureNormalization:
+    mean: float
+    std: float
+    count: int
+
+
+def normalization_sidecar_path(model_path: Path) -> Path:
+    return Path(str(model_path) + ".normalization.json")
+
+
+def compute_feature_normalization(features: Iterable[np.ndarray]) -> FeatureNormalization:
+    total = 0.0
+    total_squared = 0.0
+    count = 0
+
+    for feature in features:
+        values = feature.astype(np.float64, copy=False)
+        total += float(values.sum())
+        total_squared += float(np.square(values).sum())
+        count += int(values.size)
+
+    if count == 0:
+        raise ValueError("Cannot compute normalization stats without features.")
+
+    mean = total / count
+    variance = max(total_squared / count - mean * mean, 0.0)
+    std = max(float(np.sqrt(variance)), MIN_NORMALIZATION_STD)
+    return FeatureNormalization(mean=mean, std=std, count=count)
+
+
+def normalize_feature(
+    feature: np.ndarray,
+    normalization: FeatureNormalization | None,
+) -> np.ndarray:
+    if normalization is None:
+        return feature.astype(np.float32, copy=False)
+    return ((feature - normalization.mean) / normalization.std).astype(np.float32)
+
+
+def save_feature_normalization(model_path: Path, normalization: FeatureNormalization) -> None:
+    sidecar = normalization_sidecar_path(model_path)
+    sidecar.write_text(json.dumps(asdict(normalization), indent=2), encoding="utf-8")
+
+
+def load_feature_normalization(model_path: Path) -> FeatureNormalization | None:
+    sidecar = normalization_sidecar_path(model_path)
+    if not sidecar.exists():
+        return None
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    return FeatureNormalization(
+        mean=float(payload["mean"]),
+        std=max(float(payload["std"]), MIN_NORMALIZATION_STD),
+        count=int(payload["count"]),
+    )
 
 
 def load_wav_mono(path: Path, *, target_rate: int = SAMPLE_RATE) -> tuple[np.ndarray, int]:
@@ -40,7 +103,12 @@ def resample_linear(audio: np.ndarray, source_rate: int, target_rate: int) -> np
     return np.interp(target_times, source_times, audio).astype(np.float32)
 
 
-def pad_or_trim(audio: np.ndarray, *, seconds: float = WINDOW_SECONDS, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+def pad_or_trim(
+    audio: np.ndarray,
+    *,
+    seconds: float = WINDOW_SECONDS,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
     target = int(round(seconds * sample_rate))
     if len(audio) == target:
         return audio.astype(np.float32, copy=False)
@@ -68,7 +136,11 @@ def mel_filterbank(
     f_max: float | None = None,
 ) -> np.ndarray:
     f_max = f_max or sample_rate / 2
-    mel_points = np.linspace(_hz_to_mel(np.array([f_min]))[0], _hz_to_mel(np.array([f_max]))[0], n_mels + 2)
+    mel_points = np.linspace(
+        _hz_to_mel(np.array([f_min]))[0],
+        _hz_to_mel(np.array([f_max]))[0],
+        n_mels + 2,
+    )
     hz_points = _mel_to_hz(mel_points)
     bins = np.floor((n_fft + 1) * hz_points / sample_rate).astype(int)
 

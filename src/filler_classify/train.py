@@ -10,21 +10,33 @@ import numpy as np
 
 from .config import LABEL_TO_INDEX, TARGET_LABELS
 from .dataset import ManifestRow, read_manifest
-from .features import features_for_file
+from .features import (
+    FeatureNormalization,
+    compute_feature_normalization,
+    features_for_file,
+    normalize_feature,
+    save_feature_normalization,
+)
 from .metrics import class_metric, classification_metrics
 from .model import build_cnn, import_torch, save_label_sidecar
 
 
 class ClipDataset:
-    def __init__(self, rows: list[ManifestRow]):
+    def __init__(
+        self,
+        rows: list[ManifestRow],
+        *,
+        normalization: FeatureNormalization | None = None,
+    ):
         self.rows = rows
+        self.normalization = normalization
 
     def __len__(self) -> int:
         return len(self.rows)
 
     def __getitem__(self, index: int):
         row = self.rows[index]
-        features = features_for_file(Path(row.clip_path))
+        features = normalize_feature(features_for_file(Path(row.clip_path)), self.normalization)
         label = LABEL_TO_INDEX[row.target_label]
         return features[None, :, :], label
 
@@ -35,14 +47,24 @@ def _batch(items):
     return torch.tensor(np.stack(xs), dtype=torch.float32), torch.tensor(ys, dtype=torch.long)
 
 
-def _validation_metrics(model: Any, rows: list[ManifestRow]) -> dict[str, Any]:
+def _features_for_rows(rows: list[ManifestRow]):
+    for row in rows:
+        yield features_for_file(Path(row.clip_path))
+
+
+def _validation_metrics(
+    model: Any,
+    rows: list[ManifestRow],
+    *,
+    normalization: FeatureNormalization,
+) -> dict[str, Any]:
     torch = import_torch()
     confusion = np.zeros((len(TARGET_LABELS), len(TARGET_LABELS)), dtype=np.int64)
     model.eval()
     with torch.no_grad():
         for row in rows:
             true_index = LABEL_TO_INDEX[row.target_label]
-            feature = features_for_file(Path(row.clip_path))
+            feature = normalize_feature(features_for_file(Path(row.clip_path)), normalization)
             x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
             logits = model(x)
             pred_index = int(torch.argmax(logits, dim=1).item())
@@ -93,7 +115,8 @@ def train(
     if not validation_rows:
         raise ValueError("No validation rows found in manifest.")
 
-    dataset = ClipDataset(rows)
+    normalization = compute_feature_normalization(_features_for_rows(rows))
+    dataset = ClipDataset(rows, normalization=normalization)
     model = build_cnn(num_classes=len(TARGET_LABELS))
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = torch.nn.CrossEntropyLoss()
@@ -118,7 +141,11 @@ def train(
             total_loss += float(loss.detach()) * len(y)
             total += len(y)
 
-        validation_metrics = _validation_metrics(model, validation_rows)
+        validation_metrics = _validation_metrics(
+            model,
+            validation_rows,
+            normalization=normalization,
+        )
         filler_precision = class_metric(validation_metrics, "filler", "precision")
         filler_recall = class_metric(validation_metrics, "filler", "recall")
         filler_f1 = class_metric(validation_metrics, "filler", "f1")
@@ -144,6 +171,7 @@ def train(
     traced = torch.jit.trace(model, example)
     traced.save(str(output_path))
     save_label_sidecar(output_path)
+    save_feature_normalization(output_path, normalization)
     print(
         f"Selected epoch {best_epoch} with "
         f"val_filler_f1={class_metric(best_metrics, 'filler', 'f1'):.4f} "

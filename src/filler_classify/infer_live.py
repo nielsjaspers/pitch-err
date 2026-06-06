@@ -15,7 +15,12 @@ from .events import (
     LiveEventState,
     prediction_from_probabilities,
 )
-from .features import log_mel_spectrogram, pad_or_trim
+from .features import (
+    load_feature_normalization,
+    log_mel_spectrogram,
+    normalize_feature,
+    pad_or_trim,
+)
 from .feedback_client import FeedbackClient
 from .model import import_torch, load_labels
 from .vad import is_silent
@@ -35,6 +40,7 @@ def run_live(
 ) -> None:
     torch = import_torch()
     labels = load_labels(model_path)
+    normalization = load_feature_normalization(model_path)
     model = torch.jit.load(str(model_path))
     model.eval()
     feedback = FeedbackClient(feedback_url)
@@ -62,7 +68,10 @@ def run_live(
             continue
 
         timestamp = time.monotonic() - stream_start
-        feature = log_mel_spectrogram(pad_or_trim(chunk), sample_rate=SAMPLE_RATE)
+        feature = normalize_feature(
+            log_mel_spectrogram(pad_or_trim(chunk), sample_rate=SAMPLE_RATE),
+            normalization,
+        )
         with torch.no_grad():
             x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
             probabilities = torch.softmax(model(x), dim=1).cpu().numpy()[0]

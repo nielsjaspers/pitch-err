@@ -11,7 +11,7 @@ import numpy as np
 from .config import LABEL_TO_INDEX
 from .dataset import read_manifest
 from .events import DEFAULT_FILLER_THRESHOLD, prediction_from_probabilities
-from .features import features_for_file
+from .features import features_for_file, load_feature_normalization, normalize_feature
 from .metrics import class_metric, classification_metrics
 from .model import import_torch, load_labels
 
@@ -48,6 +48,7 @@ def evaluate(
 ) -> None:
     torch = import_torch()
     labels = load_labels(model_path)
+    normalization = load_feature_normalization(model_path)
     model = torch.jit.load(str(model_path))
     model.eval()
 
@@ -62,7 +63,7 @@ def evaluate(
         true_index = LABEL_TO_INDEX[row.target_label]
         pred_index = _predict(
             model,
-            features_for_file(Path(row.clip_path)),
+            normalize_feature(features_for_file(Path(row.clip_path)), normalization),
             labels,
             filler_threshold=filler_threshold,
         )
