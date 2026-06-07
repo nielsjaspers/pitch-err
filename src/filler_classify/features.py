@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import wave
 from collections.abc import Iterable
@@ -12,6 +13,7 @@ from .config import SAMPLE_RATE, WINDOW_SECONDS
 
 
 MIN_NORMALIZATION_STD = 1e-6
+FEATURE_CACHE_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,37 @@ class FeatureNormalization:
     mean: float
     std: float
     count: int
+
+
+class FeatureCache:
+    def __init__(self, cache_dir: Path):
+        self.cache_dir = Path(cache_dir)
+
+    def load_or_compute(self, path: Path) -> np.ndarray:
+        cache_path = self.path_for_file(path)
+        if cache_path.exists():
+            return np.load(cache_path).astype(np.float32, copy=False)
+
+        feature = features_for_file(path)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cache_path, feature)
+        return feature
+
+    def path_for_file(self, path: Path) -> Path:
+        path = Path(path)
+        stat = path.stat()
+        key = "|".join(
+            [
+                f"v{FEATURE_CACHE_VERSION}",
+                str(path.resolve()),
+                str(stat.st_size),
+                str(stat.st_mtime_ns),
+                str(SAMPLE_RATE),
+                str(WINDOW_SECONDS),
+            ]
+        )
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+        return self.cache_dir / f"{digest}.npy"
 
 
 def normalization_sidecar_path(model_path: Path) -> Path:

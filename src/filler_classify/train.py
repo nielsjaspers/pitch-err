@@ -11,6 +11,7 @@ import numpy as np
 from .config import LABEL_TO_INDEX, TARGET_LABELS
 from .dataset import ManifestRow, read_manifest
 from .features import (
+    FeatureCache,
     FeatureNormalization,
     compute_feature_normalization,
     features_for_file,
@@ -26,9 +27,11 @@ class ClipDataset:
         self,
         rows: list[ManifestRow],
         *,
+        feature_cache: FeatureCache | None = None,
         normalization: FeatureNormalization | None = None,
     ):
         self.rows = rows
+        self.feature_cache = feature_cache
         self.normalization = normalization
 
     def __len__(self) -> int:
@@ -36,7 +39,7 @@ class ClipDataset:
 
     def __getitem__(self, index: int):
         row = self.rows[index]
-        features = normalize_feature(features_for_file(Path(row.clip_path)), self.normalization)
+        features = normalize_feature(_features_for_row(row, self.feature_cache), self.normalization)
         label = LABEL_TO_INDEX[row.target_label]
         return features[None, :, :], label
 
@@ -47,15 +50,23 @@ def _batch(items):
     return torch.tensor(np.stack(xs), dtype=torch.float32), torch.tensor(ys, dtype=torch.long)
 
 
-def _features_for_rows(rows: list[ManifestRow]):
+def _features_for_row(row: ManifestRow, feature_cache: FeatureCache | None) -> np.ndarray:
+    path = Path(row.clip_path)
+    if feature_cache is None:
+        return features_for_file(path)
+    return feature_cache.load_or_compute(path)
+
+
+def _features_for_rows(rows: list[ManifestRow], feature_cache: FeatureCache | None):
     for row in rows:
-        yield features_for_file(Path(row.clip_path))
+        yield _features_for_row(row, feature_cache)
 
 
 def _validation_metrics(
     model: Any,
     rows: list[ManifestRow],
     *,
+    feature_cache: FeatureCache | None,
     normalization: FeatureNormalization,
 ) -> dict[str, Any]:
     torch = import_torch()
@@ -64,7 +75,7 @@ def _validation_metrics(
     with torch.no_grad():
         for row in rows:
             true_index = LABEL_TO_INDEX[row.target_label]
-            feature = normalize_feature(features_for_file(Path(row.clip_path)), normalization)
+            feature = normalize_feature(_features_for_row(row, feature_cache), normalization)
             x = torch.tensor(feature[None, None, :, :], dtype=torch.float32)
             logits = model(x)
             pred_index = int(torch.argmax(logits, dim=1).item())
@@ -98,6 +109,7 @@ def train(
     batch_size: int = 32,
     learning_rate: float = 1e-3,
     seed: int = 13,
+    feature_cache_dir: Path | None = Path("data/processed/feature_cache"),
 ) -> None:
     torch = import_torch()
     random.seed(seed)
@@ -115,8 +127,9 @@ def train(
     if not validation_rows:
         raise ValueError("No validation rows found in manifest.")
 
-    normalization = compute_feature_normalization(_features_for_rows(rows))
-    dataset = ClipDataset(rows, normalization=normalization)
+    feature_cache = FeatureCache(feature_cache_dir) if feature_cache_dir is not None else None
+    normalization = compute_feature_normalization(_features_for_rows(rows, feature_cache))
+    dataset = ClipDataset(rows, feature_cache=feature_cache, normalization=normalization)
     model = build_cnn(num_classes=len(TARGET_LABELS))
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = torch.nn.CrossEntropyLoss()
@@ -144,6 +157,7 @@ def train(
         validation_metrics = _validation_metrics(
             model,
             validation_rows,
+            feature_cache=feature_cache,
             normalization=normalization,
         )
         filler_precision = class_metric(validation_metrics, "filler", "precision")
@@ -188,6 +202,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument(
+        "--feature-cache-dir",
+        type=Path,
+        default=Path("data/processed/feature_cache"),
+    )
+    parser.add_argument("--no-feature-cache", action="store_true")
     args = parser.parse_args(argv)
 
     train(
@@ -197,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
+        feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
     )
     return 0
 

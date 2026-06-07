@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from filler_classify.features import (
+    FeatureCache,
     compute_feature_normalization,
     features_for_file,
     load_feature_normalization,
@@ -17,6 +18,14 @@ from filler_classify.features import (
 from filler_classify.vad import detect_long_silence, is_silent
 
 
+def _write_silent_wav(path: Path) -> None:
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16_000)
+        handle.writeframes(b"\x00\x00" * 16_000)
+
+
 def test_log_mel_shape_for_one_second_audio() -> None:
     audio = np.zeros(16_000, dtype=np.float32)
     features = log_mel_spectrogram(audio)
@@ -25,12 +34,23 @@ def test_log_mel_shape_for_one_second_audio() -> None:
 
 def test_features_for_pcm_wav(tmp_path: Path) -> None:
     path = tmp_path / "clip.wav"
-    with wave.open(str(path), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(16_000)
-        handle.writeframes(b"\x00\x00" * 16_000)
+    _write_silent_wav(path)
     assert features_for_file(path).shape == (64, 98)
+
+
+def test_feature_cache_stores_precomputed_log_mel_features(tmp_path: Path) -> None:
+    path = tmp_path / "clip.wav"
+    cache = FeatureCache(tmp_path / "feature_cache")
+    _write_silent_wav(path)
+
+    first = cache.load_or_compute(path)
+    cached_path = cache.path_for_file(path)
+    second = cache.load_or_compute(path)
+
+    assert cached_path.exists()
+    assert list(cache.cache_dir.glob("*.npy")) == [cached_path]
+    assert first.shape == (64, 98)
+    assert np.array_equal(second, first)
 
 
 def test_feature_normalization_sidecar_roundtrip_and_application(tmp_path: Path) -> None:
