@@ -13,3 +13,4 @@ reports/metrics/
 reports/figures/
 tmp/
 firmware/**/secrets.py
+runs/

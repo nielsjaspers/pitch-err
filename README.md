@@ -60,6 +60,39 @@ uv run filler-train \
 
 Full training uses the same command without `--limit`. The exported artifact is TorchScript plus a sidecar JSON file with the label order.
 
+Training runs on CPU by default. On Apple Silicon, pass `--device mps` to train on
+the local GPU, or `--device auto` to prefer MPS, then CUDA, then CPU. The saved
+TorchScript artifact is exported on CPU so it can still run on Raspberry Pi.
+
+Tracked training run:
+
+```bash
+uv run filler-train \
+  --manifest data/processed/manifest.csv \
+  --runs-dir runs \
+  --purpose full \
+  --dataset-scope clips \
+  --epochs 50 \
+  --learning-rate 0.0001 \
+  --batch-size 32 \
+  --seed 42 \
+  --device mps \
+  --progress auto \
+  --notes "first full run after Pico UDP feedback path"
+```
+
+This creates a timestamped run directory and updates it during training. `config.yaml`,
+`metrics/history.json`, `metrics/latest.json`, `metrics/validation.json`, and
+`logs/train.jsonl` are written at the start and after every completed epoch.
+`artifacts/latest.pt` tracks the latest completed epoch, `artifacts/best.pt` tracks
+the best validation checkpoint so far, and `artifacts/epochs/epoch-XXXX.pt` keeps
+per-epoch checkpoints. Label and normalization sidecars are written beside each
+TorchScript checkpoint.
+
+`--progress auto` uses an inline progress bar in an interactive terminal and falls back
+to one summary line per epoch when output is redirected. Use `--progress bar`, `lines`,
+or `none` to force a mode.
+
 ## Evaluation
 
 ```bash
