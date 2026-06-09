@@ -10,6 +10,7 @@ from filler_classify.features import (
     compute_feature_normalization,
     features_for_file,
     load_feature_normalization,
+    load_wav_mono,
     log_mel_spectrogram,
     normalization_sidecar_path,
     normalize_feature,
@@ -36,6 +37,25 @@ def test_features_for_pcm_wav(tmp_path: Path) -> None:
     path = tmp_path / "clip.wav"
     _write_silent_wav(path)
     assert features_for_file(path).shape == (64, 98)
+
+
+def test_load_wav_mono_supports_24_bit_pcm(tmp_path: Path) -> None:
+    path = tmp_path / "clip_24bit.wav"
+    samples = [-8_388_608, 0, 8_388_607]
+    frames = bytearray()
+    for sample in samples:
+        frames.extend(int(sample).to_bytes(3, byteorder="little", signed=True))
+
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(3)
+        handle.setframerate(16_000)
+        handle.writeframes(bytes(frames))
+
+    audio, sample_rate = load_wav_mono(path)
+
+    assert sample_rate == 16_000
+    assert np.allclose(audio, np.array([-1.0, 0.0, 8_388_607 / 8_388_608], dtype=np.float32))
 
 
 def test_feature_cache_stores_precomputed_log_mel_features(tmp_path: Path) -> None:

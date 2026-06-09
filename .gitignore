@@ -11,3 +11,5 @@ models/*
 !models/README.md
 reports/metrics/
 reports/figures/
+tmp/
+firmware/**/secrets.py

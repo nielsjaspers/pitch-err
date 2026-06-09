@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import socket
+
 import numpy as np
 
 from filler_classify.audio_receiver import PCMStreamBuffer, pcm16_bytes_to_float32
@@ -112,3 +115,18 @@ def test_feedback_client_mock_records_buzzable_events() -> None:
     client.send("speech", confidence=0.9, timestamp_seconds=2.0)
     assert client.mock_events[0]["pattern"] == "short"
     assert client.mock_events[1]["pattern"] == "none"
+
+
+def test_feedback_client_sends_buzzable_events_over_udp() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(1.0)
+        host, port = server.getsockname()
+
+        client = FeedbackClient(f"udp://{host}:{port}")
+        client.send("filler", confidence=0.8, timestamp_seconds=1.0)
+        data, _addr = server.recvfrom(512)
+
+    payload = json.loads(data.decode("utf-8"))
+    assert payload["label"] == "filler"
+    assert payload["pattern"] == "short"

@@ -113,6 +113,14 @@ def load_wav_mono(path: Path, *, target_rate: int = SAMPLE_RATE) -> tuple[np.nda
 
     if sample_width == 2:
         audio = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif sample_width == 3:
+        raw = np.frombuffer(frames, dtype=np.uint8)
+        if len(raw) % 3:
+            raw = raw[: -(len(raw) % 3)]
+        samples = raw.reshape(-1, 3).astype(np.int32)
+        values = samples[:, 0] | (samples[:, 1] << 8) | (samples[:, 2] << 16)
+        values = np.where(values >= 0x800000, values - 0x1000000, values)
+        audio = values.astype(np.float32) / 8388608.0
     elif sample_width == 4:
         audio = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
     else:

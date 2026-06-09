@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -28,6 +29,16 @@ class FeedbackClient:
             return
 
         data = json.dumps(payload).encode("utf-8")
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme == "udp":
+            port = parsed.port
+            if parsed.hostname is None or port is None:
+                raise ValueError("UDP feedback URL must include host and port")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(self.timeout_seconds)
+                sock.sendto(data, (parsed.hostname, port))
+            return
+
         request = urllib.request.Request(
             self.url,
             data=data,

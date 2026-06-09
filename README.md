@@ -84,13 +84,15 @@ File inference uses the same 1 second window and hop logic as live inference, an
 
 ```bash
 uv run filler-infer-live \
-  --model models/filler_cnn.pt \
+  --model models/longer_filler_cnn.pt \
   --listen-host 0.0.0.0 \
   --listen-port 5005 \
-  --feedback-url http://feedback-pico.local/buzz
+  --feedback-url udp://192.168.4.1:5006
 ```
 
-The expected recording stream is 16 kHz mono signed 16-bit PCM over UDP. The feedback Pico receives simple HTTP requests with the event name.
+The expected recording stream is 16 kHz mono signed 16-bit PCM over UDP. The recording
+Pico can also receive simple UDP feedback packets and blink its onboard LED when a
+filler is detected. See `firmware/recording_pico/README.md` for the `mpremote` setup.
 
 ## Project layout
 
