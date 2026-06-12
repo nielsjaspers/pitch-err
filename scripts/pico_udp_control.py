@@ -22,7 +22,7 @@ def send_control(host: str, port: int, command: str, *, timeout_seconds: float) 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send a UDP control command to the recording Pico.")
-    parser.add_argument("command", choices=("blink", "status"))
+    parser.add_argument("command", choices=("blink", "filler", "silence_long", "status"))
     parser.add_argument("--host", default="192.168.4.1")
     parser.add_argument("--port", type=int, default=5006)
     parser.add_argument("--timeout-seconds", type=float, default=1.0)

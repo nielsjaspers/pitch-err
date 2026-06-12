@@ -3,7 +3,7 @@ import network
 import select
 import socket
 import time
-from machine import I2S, Pin
+from machine import I2C, I2S, Pin
 
 try:
     import secrets
@@ -32,6 +32,38 @@ HTTP_PORT = getattr(secrets, "HTTP_PORT", 80)
 
 BLINK_MS = getattr(secrets, "BLINK_MS", 120)
 WIFI_CONNECT_TIMEOUT_MS = getattr(secrets, "WIFI_CONNECT_TIMEOUT_MS", 15_000)
+
+HAPTIC_ENABLED = getattr(secrets, "HAPTIC_ENABLED", True)
+HAPTIC_I2C_ID = getattr(secrets, "HAPTIC_I2C_ID", 0)
+HAPTIC_SDA_PIN = getattr(secrets, "HAPTIC_SDA_PIN", 4)
+HAPTIC_SCL_PIN = getattr(secrets, "HAPTIC_SCL_PIN", 5)
+HAPTIC_I2C_FREQ = getattr(secrets, "HAPTIC_I2C_FREQ", 400_000)
+DRV2605_ADDR = getattr(secrets, "DRV2605_ADDR", 0x5A)
+
+REG_MODE = 0x01
+REG_RTPIN = 0x02
+REG_LIBRARY = 0x03
+REG_WAVESEQ1 = 0x04
+REG_GO = 0x0C
+REG_OVERDRIVE = 0x0D
+REG_SUSTAINPOS = 0x0E
+REG_SUSTAINNEG = 0x0F
+REG_BREAK = 0x10
+REG_AUDIOMAX = 0x13
+REG_FEEDBACK = 0x1A
+REG_CONTROL3 = 0x1D
+
+MODE_INTERNAL_TRIGGER = 0x00
+MODE_REALTIME = 0x05
+LIBRARY_TS2200_A = 0x01
+
+HAPTIC_PATTERN_SEGMENTS = {
+    "filler": ((127, 130), (0, 80), (127, 130)),
+    "double_strong": ((127, 130), (0, 80), (127, 130)),
+    "short": ((127, 130), (0, 80), (127, 130)),
+    "silence_long": ((68, 520),),
+    "long_soft": ((68, 520),),
+}
 
 audio_status = "starting"
 audio_packets = 0
@@ -110,6 +142,95 @@ class Blinker:
             self.led.off()
 
 
+class HapticMotor:
+    def __init__(self):
+        self.enabled = False
+        self.i2c = None
+        self.segments = ()
+        self.segment_index = 0
+        self.next_at = time.ticks_ms()
+        self.active = False
+
+        if not HAPTIC_ENABLED:
+            print("haptic status: disabled")
+            return
+
+        try:
+            self.i2c = I2C(
+                HAPTIC_I2C_ID,
+                sda=Pin(HAPTIC_SDA_PIN),
+                scl=Pin(HAPTIC_SCL_PIN),
+                freq=HAPTIC_I2C_FREQ,
+            )
+            if DRV2605_ADDR not in self.i2c.scan():
+                print("haptic status: drv2605_not_found")
+                return
+            self._setup()
+            self.enabled = True
+            print("haptic status: ready")
+        except Exception as exc:
+            print("haptic status: error", type(exc).__name__, exc)
+
+    def _write_reg(self, reg, value):
+        self.i2c.writeto_mem(DRV2605_ADDR, reg, bytes([value & 0xFF]))
+
+    def _read_reg(self, reg):
+        return self.i2c.readfrom_mem(DRV2605_ADDR, reg, 1)[0]
+
+    def _setup(self):
+        self._write_reg(REG_MODE, MODE_INTERNAL_TRIGGER)
+        self._write_reg(REG_RTPIN, 0)
+        self._write_reg(REG_WAVESEQ1, 1)
+        self._write_reg(REG_WAVESEQ1 + 1, 0)
+        self._write_reg(REG_OVERDRIVE, 0)
+        self._write_reg(REG_SUSTAINPOS, 0)
+        self._write_reg(REG_SUSTAINNEG, 0)
+        self._write_reg(REG_BREAK, 0)
+        self._write_reg(REG_AUDIOMAX, 0x64)
+        self._write_reg(REG_FEEDBACK, self._read_reg(REG_FEEDBACK) & 0x7F)
+        self._write_reg(REG_CONTROL3, self._read_reg(REG_CONTROL3) | 0x20)
+        self._write_reg(REG_LIBRARY, LIBRARY_TS2200_A)
+        self._write_reg(REG_MODE, MODE_REALTIME)
+        self._write_reg(REG_RTPIN, 0)
+
+    def trigger(self, pattern):
+        if not self.enabled:
+            return
+        segments = HAPTIC_PATTERN_SEGMENTS.get(pattern)
+        if not segments:
+            return
+        self.segments = segments
+        self.segment_index = 0
+        self.active = True
+        self._start_current_segment()
+
+    def _start_current_segment(self):
+        strength, duration_ms = self.segments[self.segment_index]
+        self._write_reg(REG_MODE, MODE_REALTIME)
+        self._write_reg(REG_RTPIN, strength)
+        self.next_at = time.ticks_add(time.ticks_ms(), duration_ms)
+
+    def poll(self):
+        if not self.active:
+            return
+        if time.ticks_diff(time.ticks_ms(), self.next_at) < 0:
+            return
+        self.segment_index += 1
+        if self.segment_index >= len(self.segments):
+            self._write_reg(REG_RTPIN, 0)
+            self.active = False
+            return
+        self._start_current_segment()
+
+
+def feedback_pattern(data):
+    if b"silence_long" in data or b"long_soft" in data:
+        return "silence_long"
+    if b"filler" in data or b"double_strong" in data or b"short" in data or b"blink" in data:
+        return "filler"
+    return None
+
+
 def start_feedback_server(ip_address):
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if hasattr(socket, "SO_REUSEADDR"):
@@ -151,7 +272,7 @@ def respond(conn, status, body):
     )
 
 
-def poll_feedback(server, poller, blinker):
+def poll_feedback(server, poller, blinker, haptic):
     global audio_packets, audio_status
     for sock, _event in poller.poll(0):
         if sock is not server:
@@ -166,6 +287,7 @@ def poll_feedback(server, poller, blinker):
             path = request_path(request)
             if path in (b"/blink", b"/buzz"):
                 blinker.trigger()
+                haptic.trigger("filler")
                 respond(conn, "200 OK", "blink\n")
             elif path == b"/status":
                 respond(
@@ -181,7 +303,7 @@ def poll_feedback(server, poller, blinker):
             conn.close()
 
 
-def poll_control(sock, blinker):
+def poll_control(sock, blinker, haptic):
     global audio_packets, audio_status
     while True:
         try:
@@ -197,8 +319,12 @@ def poll_control(sock, blinker):
                 ).encode(),
                 addr,
             )
-        elif b"blink" in data or b"filler" in data or b"short" in data:
+        else:
+            pattern = feedback_pattern(data)
+            if pattern is None:
+                continue
             blinker.trigger()
+            haptic.trigger(pattern)
 
 
 def start_i2s():
@@ -253,12 +379,15 @@ def run():
     server, poller = start_feedback_server(wlan.ifconfig()[0])
     control_sock = start_control_socket(ip_address)
     blinker = Blinker()
+    haptic = HapticMotor()
     i2s = None
+    i2s_available = True
     try:
         i2s = start_i2s()
         audio_status = "streaming"
         print("i2s status: streaming")
     except Exception as exc:
+        i2s_available = False
         audio_status = "i2s_error:{}".format(type(exc).__name__)
         print("i2s status:", audio_status, exc)
     audio_sock = start_audio_socket()
@@ -271,8 +400,27 @@ def run():
 
     try:
         while True:
-            poll_control(control_sock, blinker)
-            poll_feedback(server, poller, blinker)
+            poll_control(control_sock, blinker, haptic)
+            poll_feedback(server, poller, blinker, haptic)
+            blinker.poll()
+            haptic.poll()
+
+            if haptic.active:
+                if i2s is not None:
+                    i2s.deinit()
+                    i2s = None
+                    audio_status = "haptic_muted"
+                time.sleep_ms(10)
+                continue
+
+            if i2s is None and i2s_available:
+                try:
+                    i2s = start_i2s()
+                    audio_status = "streaming"
+                except Exception as exc:
+                    i2s_available = False
+                    audio_status = "i2s_error:{}".format(type(exc).__name__)
+                    print("i2s status:", audio_status, exc)
 
             if i2s is not None:
                 read_count = i2s.readinto(raw_audio)
@@ -283,9 +431,10 @@ def run():
             else:
                 time.sleep_ms(20)
 
-            poll_control(control_sock, blinker)
-            poll_feedback(server, poller, blinker)
+            poll_control(control_sock, blinker, haptic)
+            poll_feedback(server, poller, blinker, haptic)
             blinker.poll()
+            haptic.poll()
 
             now = time.ticks_ms()
             if time.ticks_diff(now, last_report) >= 5_000:

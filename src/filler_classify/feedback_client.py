@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 
 
 FEEDBACK_PATTERNS = {
-    "filler": "short",
-    "silence_long": "double",
+    "filler": "double_strong",
+    "silence_long": "long_soft",
     "speech": "none",
     "noise": "none",
 }
