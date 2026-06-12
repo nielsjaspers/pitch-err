@@ -95,10 +95,12 @@ HAPTIC_SDA_PIN = 4
 HAPTIC_SCL_PIN = 5
 HAPTIC_I2C_FREQ = 400_000
 DRV2605_ADDR = 0x5A
+HAPTIC_MUTE_TAIL_MS = 40
 ```
 
 Set `HAPTIC_ENABLED = False` if you want to run the audio path without the DRV2605L
-connected.
+connected. `HAPTIC_MUTE_TAIL_MS` controls how long the firmware keeps discarding audio
+after each haptic segment, which helps flush motor noise from the I2S buffer.
 
 ## Copy Firmware To The Pico
 
@@ -153,8 +155,8 @@ uv run python scripts/pico_udp_control.py silence_long
 ```
 
 `filler` triggers two strong short buzzes. `silence_long` triggers one longer, softer
-buzz. While the haptic motor is active, the firmware stops I2S and resumes it after the
-buzz so the microphone does not stream the motor vibration.
+buzz. While the haptic motor is active, the firmware keeps draining I2S and discards
+those frames instead of streaming them, so the host does not receive motor vibration.
 
 ## Run Live Inference
 

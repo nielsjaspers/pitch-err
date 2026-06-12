@@ -44,8 +44,9 @@ Feedback patterns:
 - `filler`: two strong short buzzes
 - `silence_long`: one longer, softer buzz
 
-While the haptic motor is active, the firmware deinitializes I2S and resumes it after the
-buzz ends so the microphone does not stream the motor vibration.
+While the haptic motor is active, the firmware keeps draining I2S but discards those
+audio frames instead of streaming them. This keeps the audio driver alive while preventing
+motor vibration from being sent to the host.
 
 ## Network mode
 

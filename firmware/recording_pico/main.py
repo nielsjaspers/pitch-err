@@ -39,6 +39,7 @@ HAPTIC_SDA_PIN = getattr(secrets, "HAPTIC_SDA_PIN", 4)
 HAPTIC_SCL_PIN = getattr(secrets, "HAPTIC_SCL_PIN", 5)
 HAPTIC_I2C_FREQ = getattr(secrets, "HAPTIC_I2C_FREQ", 400_000)
 DRV2605_ADDR = getattr(secrets, "DRV2605_ADDR", 0x5A)
+HAPTIC_MUTE_TAIL_MS = getattr(secrets, "HAPTIC_MUTE_TAIL_MS", 40)
 
 REG_MODE = 0x01
 REG_RTPIN = 0x02
@@ -149,6 +150,7 @@ class HapticMotor:
         self.segments = ()
         self.segment_index = 0
         self.next_at = time.ticks_ms()
+        self.audio_muted_until = time.ticks_ms()
         self.active = False
 
         if not HAPTIC_ENABLED:
@@ -209,6 +211,7 @@ class HapticMotor:
         self._write_reg(REG_MODE, MODE_REALTIME)
         self._write_reg(REG_RTPIN, strength)
         self.next_at = time.ticks_add(time.ticks_ms(), duration_ms)
+        self.audio_muted_until = time.ticks_add(self.next_at, HAPTIC_MUTE_TAIL_MS)
 
     def poll(self):
         if not self.active:
@@ -221,6 +224,11 @@ class HapticMotor:
             self.active = False
             return
         self._start_current_segment()
+
+    def audio_is_muted(self):
+        if self.active:
+            return True
+        return time.ticks_diff(time.ticks_ms(), self.audio_muted_until) < 0
 
 
 def feedback_pattern(data):
@@ -405,14 +413,6 @@ def run():
             blinker.poll()
             haptic.poll()
 
-            if haptic.active:
-                if i2s is not None:
-                    i2s.deinit()
-                    i2s = None
-                    audio_status = "haptic_muted"
-                time.sleep_ms(10)
-                continue
-
             if i2s is None and i2s_available:
                 try:
                     i2s = start_i2s()
@@ -425,9 +425,13 @@ def run():
             if i2s is not None:
                 read_count = i2s.readinto(raw_audio)
                 if read_count and read_count > 0:
-                    packet_size = int32_le_to_pcm16_le(raw_audio, pcm_packet, read_count)
-                    audio_sock.sendto(memoryview(pcm_packet)[:packet_size], audio_target)
-                    audio_packets += 1
+                    if haptic.audio_is_muted():
+                        audio_status = "haptic_muted"
+                    else:
+                        audio_status = "streaming"
+                        packet_size = int32_le_to_pcm16_le(raw_audio, pcm_packet, read_count)
+                        audio_sock.sendto(memoryview(pcm_packet)[:packet_size], audio_target)
+                        audio_packets += 1
             else:
                 time.sleep_ms(20)
 
