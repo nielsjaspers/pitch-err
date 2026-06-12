@@ -12,6 +12,7 @@ dependencies = [
 train = [
   "torch>=2.2",
   "scikit-learn>=1.4",
+  "matplotlib>=3.8",
 ]
 dev = [
   "pytest>=8",
@@ -21,6 +22,7 @@ dev = [
 filler-manifest = "filler_classify.dataset:main"
 filler-train = "filler_classify.train:main"
 filler-evaluate = "filler_classify.evaluate:main"
+filler-benchmark = "filler_classify.benchmark:main"
 filler-infer-file = "filler_classify.infer_file:main"
 filler-infer-live = "filler_classify.infer_live:main"
 

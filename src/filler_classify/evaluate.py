@@ -8,12 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import LABEL_TO_INDEX
 from .dataset import read_manifest
 from .events import DEFAULT_FILLER_THRESHOLD, prediction_from_probabilities
 from .features import features_for_file, load_feature_normalization, normalize_feature
 from .metrics import class_metric, classification_metrics
-from .model import import_torch, load_labels
+from .model import import_torch, label_for_loaded_labels, load_labels
 
 
 def _predict(
@@ -60,7 +59,7 @@ def evaluate(
 
     confusion = np.zeros((len(labels), len(labels)), dtype=np.int64)
     for row in rows:
-        true_index = LABEL_TO_INDEX[row.target_label]
+        true_index = labels.index(label_for_loaded_labels(row.target_label, labels))
         pred_index = _predict(
             model,
             normalize_feature(features_for_file(Path(row.clip_path)), normalization),

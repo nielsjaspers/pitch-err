@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from .config import LABEL_TO_INDEX, SAMPLE_RATE, TARGET_LABELS, WINDOW_SECONDS
+from .config import SAMPLE_RATE, TARGET_LABELS, WINDOW_SECONDS
 from .dataset import ManifestRow, read_manifest
 from .features import (
     FeatureCache,
@@ -23,7 +23,15 @@ from .features import (
     save_feature_normalization,
 )
 from .metrics import class_metric, classification_metrics
-from .model import build_cnn, import_torch, save_label_sidecar
+from .model import (
+    BASELINE_VARIANT,
+    MODEL_VARIANTS,
+    build_model,
+    import_torch,
+    label_for_variant,
+    labels_for_variant,
+    save_label_sidecar,
+)
 from .run_tracking import (
     file_sha256,
     format_run_id,
@@ -64,6 +72,9 @@ class TrainingConfig:
     checkpoint_selection: str
     feature_cache_dir: str | None
     notes: str
+    model_variant: str = BASELINE_VARIANT
+    early_stopping_patience: int | None = None
+    early_stopping_min_delta: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -76,6 +87,8 @@ class TrainingResult:
     history: list[dict[str, Any]]
     train_rows: int
     validation_rows: int
+    epochs_completed: int
+    stopped_early: bool
 
 
 @dataclass(frozen=True)
@@ -88,6 +101,43 @@ class RunState:
     best_epoch: int
     best_metrics: dict[str, Any] | None
     status: str
+    stopped_early: bool = False
+    early_stopping_epoch: int | None = None
+
+
+@dataclass
+class EarlyStoppingState:
+    patience: int | None
+    min_delta: float = 0.0
+    epochs_without_improvement: int = 0
+    stopped_epoch: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.patience is not None
+
+    def update(self, *, epoch: int, is_improvement: bool) -> bool:
+        if not self.enabled:
+            return False
+        if is_improvement:
+            self.epochs_without_improvement = 0
+            return False
+
+        self.epochs_without_improvement += 1
+        if self.epochs_without_improvement >= int(self.patience):
+            self.stopped_epoch = epoch
+            return True
+        return False
+
+    def history_payload(self, *, stopped: bool) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "patience": self.patience,
+            "min_delta": self.min_delta,
+            "epochs_without_improvement": self.epochs_without_improvement,
+            "stopped": stopped,
+            "stopped_epoch": self.stopped_epoch,
+        }
 
 
 class ProgressReporter:
@@ -238,10 +288,14 @@ class ClipDataset:
         *,
         feature_cache: FeatureCache | None = None,
         normalization: FeatureNormalization | None = None,
+        labels: tuple[str, ...] = TARGET_LABELS,
+        model_variant: str = BASELINE_VARIANT,
     ):
         self.rows = rows
         self.feature_cache = feature_cache
         self.normalization = normalization
+        self.labels = labels
+        self.model_variant = model_variant
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -249,7 +303,7 @@ class ClipDataset:
     def __getitem__(self, index: int):
         row = self.rows[index]
         features = normalize_feature(_features_for_row(row, self.feature_cache), self.normalization)
-        label = LABEL_TO_INDEX[row.target_label]
+        label = self.labels.index(label_for_variant(row.target_label, self.model_variant))
         return features[None, :, :], label
 
 
@@ -317,20 +371,22 @@ def _validation_metrics(
     device: str,
     feature_cache: FeatureCache | None,
     normalization: FeatureNormalization,
+    labels: tuple[str, ...],
+    model_variant: str,
 ) -> dict[str, Any]:
     torch = import_torch()
-    confusion = np.zeros((len(TARGET_LABELS), len(TARGET_LABELS)), dtype=np.int64)
+    confusion = np.zeros((len(labels), len(labels)), dtype=np.int64)
     model.eval()
     with torch.no_grad():
         for row in rows:
-            true_index = LABEL_TO_INDEX[row.target_label]
+            true_index = labels.index(label_for_variant(row.target_label, model_variant))
             feature = normalize_feature(_features_for_row(row, feature_cache), normalization)
             x = torch.tensor(feature[None, None, :, :], dtype=torch.float32, device=device)
             logits = model(x)
             pred_index = int(torch.argmax(logits, dim=1).item())
             confusion[true_index, pred_index] += 1
 
-    metrics = classification_metrics(confusion, TARGET_LABELS)
+    metrics = classification_metrics(confusion, labels)
     metrics["rows"] = len(rows)
     return metrics
 
@@ -338,14 +394,18 @@ def _validation_metrics(
 def _is_better_validation_score(
     candidate_metrics: dict[str, Any],
     best_metrics: dict[str, Any] | None,
+    *,
+    min_delta: float = 0.0,
 ) -> bool:
     if best_metrics is None:
         return True
 
     candidate_filler_f1 = class_metric(candidate_metrics, "filler", "f1")
     best_filler_f1 = class_metric(best_metrics, "filler", "f1")
-    if candidate_filler_f1 != best_filler_f1:
-        return candidate_filler_f1 > best_filler_f1
+    if candidate_filler_f1 > best_filler_f1 + min_delta:
+        return True
+    if candidate_filler_f1 < best_filler_f1 - min_delta:
+        return False
     return float(candidate_metrics["accuracy"]) > float(best_metrics["accuracy"])
 
 
@@ -353,6 +413,7 @@ def _trace_model_to_path(
     model: Any,
     output_path: Path,
     normalization: FeatureNormalization,
+    labels: tuple[str, ...],
 ) -> None:
     torch = import_torch()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -361,7 +422,7 @@ def _trace_model_to_path(
     example = torch.zeros(1, 1, 64, 98, dtype=torch.float32)
     traced = torch.jit.trace(cpu_model, example)
     traced.save(str(output_path))
-    save_label_sidecar(output_path)
+    save_label_sidecar(output_path, labels)
     save_feature_normalization(output_path, normalization)
 
 
@@ -382,6 +443,10 @@ def _build_training_config(
     device: str,
     feature_cache_dir: Path | None,
     notes: str,
+    labels: tuple[str, ...],
+    model_variant: str,
+    early_stopping_patience: int | None,
+    early_stopping_min_delta: float,
 ) -> TrainingConfig:
     return TrainingConfig(
         run_id=run_id,
@@ -401,10 +466,13 @@ def _build_training_config(
         feature_type=FEATURE_TYPE,
         sample_rate=SAMPLE_RATE,
         window_seconds=WINDOW_SECONDS,
-        label_set=list(TARGET_LABELS),
+        label_set=list(labels),
         checkpoint_selection="validation_filler_f1_then_accuracy",
         feature_cache_dir=str(feature_cache_dir) if feature_cache_dir is not None else None,
         notes=notes,
+        model_variant=model_variant,
+        early_stopping_patience=early_stopping_patience,
+        early_stopping_min_delta=early_stopping_min_delta,
     )
 
 
@@ -413,6 +481,7 @@ def train(
     output_path: Path,
     *,
     limit: int | None = None,
+    validation_limit: int | None = None,
     epochs: int = 5,
     batch_size: int = 32,
     learning_rate: float = 1e-3,
@@ -424,22 +493,32 @@ def train(
     dataset_name: str = DATASET_NAME,
     dataset_scope: str = "full-clips",
     model_name: str = MODEL_NAME,
+    model_variant: str = BASELINE_VARIANT,
     notes: str = "",
     progress: str = "auto",
     device: str = "cpu",
+    early_stopping_patience: int | None = None,
+    early_stopping_min_delta: float = 0.0,
 ) -> TrainingResult:
     torch = import_torch()
+    if early_stopping_patience is not None and early_stopping_patience < 1:
+        raise ValueError("--early-stopping-patience must be at least 1.")
+    if early_stopping_min_delta < 0:
+        raise ValueError("--min-delta must be non-negative.")
     resolved_device = resolve_training_device(device, torch)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
     manifest_rows = read_manifest(manifest_path)
+    labels = labels_for_variant(model_variant)
     rows = [row for row in manifest_rows if row.split == "train"]
     validation_rows = [row for row in manifest_rows if row.split == "validation"]
     random.shuffle(rows)
     if limit is not None:
         rows = rows[:limit]
+    if validation_limit is not None:
+        validation_rows = validation_rows[:validation_limit]
     if not rows:
         raise ValueError("No training rows found in manifest.")
     if not validation_rows:
@@ -447,14 +526,24 @@ def train(
 
     feature_cache = FeatureCache(feature_cache_dir) if feature_cache_dir is not None else None
     normalization = compute_feature_normalization(_features_for_rows(rows, feature_cache))
-    dataset = ClipDataset(rows, feature_cache=feature_cache, normalization=normalization)
-    model = build_cnn(num_classes=len(TARGET_LABELS)).to(resolved_device)
+    dataset = ClipDataset(
+        rows,
+        feature_cache=feature_cache,
+        normalization=normalization,
+        labels=labels,
+        model_variant=model_variant,
+    )
+    model = build_model(model_variant, num_classes=len(labels)).to(resolved_device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = torch.nn.CrossEntropyLoss()
     best_state_dict: dict[str, Any] | None = None
     best_metrics: dict[str, Any] | None = None
     best_epoch = 0
     history: list[dict[str, Any]] = []
+    early_stopping = EarlyStoppingState(
+        patience=early_stopping_patience,
+        min_delta=early_stopping_min_delta,
+    )
     reporter = ProgressReporter(progress)
     config = _build_training_config(
         run_id=run_id,
@@ -472,6 +561,10 @@ def train(
         device=resolved_device,
         feature_cache_dir=feature_cache_dir,
         notes=notes,
+        labels=labels,
+        model_variant=model_variant,
+        early_stopping_patience=early_stopping_patience,
+        early_stopping_min_delta=early_stopping_min_delta,
     )
     if run_dir is not None:
         write_run_state(
@@ -484,6 +577,8 @@ def train(
                 best_epoch=best_epoch,
                 best_metrics=best_metrics,
                 status="running",
+                stopped_early=False,
+                early_stopping_epoch=None,
             )
         )
 
@@ -536,15 +631,22 @@ def train(
                 device=resolved_device,
                 feature_cache=feature_cache,
                 normalization=normalization,
+                labels=labels,
+                model_variant=model_variant,
             )
-            is_best = _is_better_validation_score(validation_metrics, best_metrics)
+            is_best = _is_better_validation_score(
+                validation_metrics,
+                best_metrics,
+                min_delta=early_stopping_min_delta,
+            )
             if is_best:
                 best_state_dict = {
                     key: value.detach().cpu().clone() for key, value in model.state_dict().items()
                 }
                 best_metrics = validation_metrics
                 best_epoch = epoch + 1
-                _trace_model_to_path(model, output_path, normalization)
+                _trace_model_to_path(model, output_path, normalization, labels)
+            stopped_now = early_stopping.update(epoch=epoch + 1, is_improvement=is_best)
             epoch_metrics = {
                 "epoch": epoch + 1,
                 "train_loss": train_loss,
@@ -553,13 +655,23 @@ def train(
                 "best_epoch": best_epoch,
                 "best_filler_f1": class_metric(best_metrics, "filler", "f1"),
             }
+            if early_stopping.enabled:
+                epoch_metrics["early_stopping"] = early_stopping.history_payload(
+                    stopped=stopped_now
+                )
             history.append(epoch_metrics)
             if run_dir is not None:
-                _trace_model_to_path(model, run_dir / "artifacts" / "latest.pt", normalization)
+                _trace_model_to_path(
+                    model,
+                    run_dir / "artifacts" / "latest.pt",
+                    normalization,
+                    labels,
+                )
                 _trace_model_to_path(
                     model,
                     run_dir / "artifacts" / "epochs" / f"epoch-{epoch + 1:04d}.pt",
                     normalization,
+                    labels,
                 )
                 write_run_state(
                     RunState(
@@ -571,6 +683,8 @@ def train(
                         best_epoch=best_epoch,
                         best_metrics=best_metrics,
                         status="running",
+                        stopped_early=early_stopping.stopped_epoch is not None,
+                        early_stopping_epoch=early_stopping.stopped_epoch,
                     ),
                     latest_metrics=epoch_metrics,
                 )
@@ -583,6 +697,8 @@ def train(
                 best_filler_f1=class_metric(best_metrics, "filler", "f1"),
                 is_best=is_best,
             )
+            if stopped_now:
+                break
     except KeyboardInterrupt:
         reporter.finish()
         if run_dir is not None:
@@ -596,6 +712,8 @@ def train(
                     best_epoch=best_epoch,
                     best_metrics=best_metrics,
                     status="interrupted",
+                    stopped_early=early_stopping.stopped_epoch is not None,
+                    early_stopping_epoch=early_stopping.stopped_epoch,
                 ),
                 latest_metrics=history[-1] if history else None,
             )
@@ -606,7 +724,7 @@ def train(
         raise RuntimeError("Training finished without a best validation checkpoint.")
     model.to("cpu")
     model.load_state_dict(best_state_dict)
-    _trace_model_to_path(model, output_path, normalization)
+    _trace_model_to_path(model, output_path, normalization, labels)
     result = TrainingResult(
         output_path=output_path,
         run_dir=run_dir,
@@ -616,6 +734,8 @@ def train(
         history=history,
         train_rows=len(rows),
         validation_rows=len(validation_rows),
+        epochs_completed=len(history),
+        stopped_early=early_stopping.stopped_epoch is not None,
     )
     if run_dir is not None:
         write_run_state(
@@ -628,6 +748,8 @@ def train(
                 best_epoch=result.best_epoch,
                 best_metrics=result.best_metrics,
                 status="completed",
+                stopped_early=result.stopped_early,
+                early_stopping_epoch=early_stopping.stopped_epoch,
             ),
             latest_metrics=history[-1] if history else None,
         )
@@ -636,6 +758,11 @@ def train(
         f"val_filler_f1={class_metric(best_metrics, 'filler', 'f1'):.4f} "
         f"val_accuracy={best_metrics['accuracy']:.4f}"
     )
+    if early_stopping.stopped_epoch is not None:
+        print(
+            f"Early stopping triggered at epoch {early_stopping.stopped_epoch} "
+            f"after {early_stopping.epochs_without_improvement} epochs without improvement"
+        )
     print(f"Wrote TorchScript model to {output_path}")
     if run_dir is not None:
         print(f"Wrote run directory to {run_dir}")
@@ -655,6 +782,12 @@ def write_run_metadata(result: TrainingResult) -> None:
             best_epoch=result.best_epoch,
             best_metrics=result.best_metrics,
             status="completed",
+            stopped_early=result.stopped_early,
+            early_stopping_epoch=(
+                result.history[-1].get("early_stopping", {}).get("stopped_epoch")
+                if result.history
+                else None
+            ),
         ),
         latest_metrics=result.history[-1] if result.history else None,
     )
@@ -669,6 +802,8 @@ def write_run_state(state: RunState, latest_metrics: dict[str, Any] | None = Non
         "best_epoch": state.best_epoch or None,
         "train_rows": state.train_rows,
         "validation_rows": state.validation_rows,
+        "early_stopped": state.stopped_early,
+        "early_stopping_epoch": state.early_stopping_epoch,
     }
     write_yaml(run_dir / "config.yaml", config_payload)
     write_json(
@@ -699,6 +834,7 @@ def resolve_run_paths(
     batch_size: int,
     seed: int,
     limit: int | None,
+    validation_limit: int | None,
 ) -> tuple[Path, Path | None, str | None]:
     if run_dir is not None and runs_dir is not None:
         raise ValueError("Use either --run-dir or --runs-dir, not both.")
@@ -744,9 +880,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset-name", default=DATASET_NAME)
     parser.add_argument("--dataset-scope", default="full-clips")
     parser.add_argument("--model-name", default=MODEL_NAME)
+    parser.add_argument(
+        "--variant",
+        choices=MODEL_VARIANTS,
+        default=BASELINE_VARIANT,
+        help="Training variant: 3-class baseline, binary filler detector, or stronger CNN.",
+    )
     parser.add_argument("--notes", default="")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--validation-limit", type=int)
     parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        help="Stop after N validation epochs without a validation filler-F1-first improvement.",
+    )
+    parser.add_argument(
+        "--min-delta",
+        type=float,
+        default=0.0,
+        help="Minimum validation filler F1 gap before accuracy is no longer treated as a tie-breaker.",
+    )
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=13)
@@ -779,6 +933,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         seed=args.seed,
         limit=args.limit,
+        validation_limit=args.validation_limit,
     )
     train(
         args.manifest,
@@ -788,6 +943,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
         seed=args.seed,
+        validation_limit=args.validation_limit,
         feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
         run_dir=run_dir,
         run_id=run_id,
@@ -795,9 +951,12 @@ def main(argv: list[str] | None = None) -> int:
         dataset_name=args.dataset_name,
         dataset_scope=args.dataset_scope,
         model_name=args.model_name,
+        model_variant=args.variant,
         notes=args.notes,
         progress=args.progress,
         device=args.device,
+        early_stopping_patience=args.early_stopping_patience,
+        early_stopping_min_delta=args.min_delta,
     )
     return 0
 

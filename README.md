@@ -63,6 +63,33 @@ uv run filler-train \
 
 Full training uses the same command without `--limit`. The exported artifact is TorchScript plus a sidecar JSON file with the label order.
 
+Training variants are explicit:
+
+```bash
+uv run filler-train --variant baseline3 --manifest data/processed/manifest.csv
+uv run filler-train --variant binary --manifest data/processed/manifest.csv
+uv run filler-train --variant strong_cnn --manifest data/processed/manifest.csv
+```
+
+`baseline3` is the existing 3-class CNN. `binary` trains `filler` vs `non_filler` while still using the original speech/noise rows. `strong_cnn` is a deeper from-scratch CNN for the same log-mel input shape, not a pretrained model.
+
+By default, training runs for every requested epoch. To stop once validation no
+longer improves, enable patience-based early stopping:
+
+```bash
+uv run filler-train \
+  --manifest data/processed/manifest.csv \
+  --runs-dir runs \
+  --epochs 50 \
+  --early-stopping-patience 5
+```
+
+Improvement uses the same rule as best-checkpoint selection: validation filler F1
+first, then validation accuracy as the tie-breaker. `--min-delta` controls how
+large the filler F1 gap must be before accuracy is no longer treated as a
+tie-breaker. The exported model is still the best validation checkpoint, not the
+last completed epoch.
+
 Training runs on CPU by default. On Apple Silicon, pass `--device mps` to train on
 the local GPU, or `--device auto` to prefer MPS, then CUDA, then CPU. The saved
 TorchScript artifact is exported on CPU so it can still run on Raspberry Pi.
@@ -105,6 +132,29 @@ uv run filler-evaluate \
   --split test \
   --output-dir reports/metrics
 ```
+
+## Benchmark reports
+
+The benchmark suite trains and compares `baseline3`, `binary`, and `strong_cnn`, then runs live-like 1 second sliding-window evaluation over full episode WAVs:
+
+```bash
+uv run --extra train filler-benchmark \
+  --mode smoke \
+  --progress lines
+```
+
+Full report run:
+
+```bash
+uv run --extra train filler-benchmark \
+  --mode full \
+  --epochs 30 \
+  --early-stopping-patience 5 \
+  --device auto \
+  --progress lines
+```
+
+Outputs are written under `reports/benchmarks/<run-id>/` and are ignored by git. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the generated CSV/JSON/PNG/SVG layout and the limitations of smoke-mode metrics.
 
 ## File inference
 
