@@ -24,6 +24,9 @@ Long silence is not trained as a model class. It is detected at runtime with an 
 
 ## Setup
 
+For the full laptop, Pico, microphone, and haptic motor setup, use
+[`docs/SETUP.md`](docs/SETUP.md).
+
 ```bash
 uv sync --extra dev
 ```
@@ -124,8 +127,9 @@ uv run filler-infer-live \
 ```
 
 The expected recording stream is 16 kHz mono signed 16-bit PCM over UDP. The recording
-Pico can also receive simple UDP feedback packets and blink its onboard LED when a
-filler is detected. See `firmware/recording_pico/README.md` for the `mpremote` setup.
+Pico also receives UDP feedback packets and drives the onboard LED plus DRV2605L haptic
+motor when `filler` or `silence_long` events are detected. See
+`firmware/recording_pico/README.md` for firmware-specific notes.
 
 ## Project layout
 
@@ -136,5 +140,5 @@ data/raw/              Local dataset, gitignored
 data/processed/        Generated manifests/features, gitignored
 models/                Generated model artifacts, gitignored
 reports/               Generated metrics and figures
-firmware/              Pico firmware notes/placeholders
+firmware/              Pico firmware and firmware-specific setup notes
 ```

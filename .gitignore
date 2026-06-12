@@ -12,5 +12,6 @@ models/*
 reports/metrics/
 reports/figures/
 tmp/
+.docs/
 firmware/**/secrets.py
 runs/

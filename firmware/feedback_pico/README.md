@@ -1,19 +1,12 @@
-# Feedback Pico 2W
+# Feedback Pico
 
-Target hardware:
+The current setup does not use separate feedback-only firmware. Audio capture and
+feedback now live together in `firmware/recording_pico/main.py`.
 
-- Raspberry Pi Pico 2W
-- DRV2605L haptic driver over I2C
+Use `../recording_pico/README.md` for firmware-specific wiring and `../../docs/SETUP.md`
+for the full setup flow.
 
-The Pi runtime sends HTTP `POST` requests containing JSON like:
+Current feedback is sent over UDP to the recording Pico:
 
-```json
-{"label": "filler", "pattern": "short", "confidence": 0.82, "timestamp_seconds": 12.5}
-```
-
-V1 pattern mapping:
-
-- `filler`: short buzz
-- `silence_long`: double buzz
-- `speech`: no buzz
-- `noise`: no buzz
+- `filler`: onboard LED plus two strong short haptic buzzes
+- `silence_long`: onboard LED plus one longer, softer haptic buzz
