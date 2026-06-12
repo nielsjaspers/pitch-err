@@ -18,14 +18,17 @@ uv sync --extra dev --extra train
 
 If matplotlib is unavailable, `filler-benchmark --skip-plots` still writes JSON and CSV files.
 
+For the full train/export/benchmark workflow and profile recommendations, see
+[`docs/TRAINING_AND_BENCHMARKING.md`](TRAINING_AND_BENCHMARKING.md).
+
 ## Smoke benchmark
 
 Smoke mode trains all three variants for one epoch on small row limits and evaluates a capped number of live-like windows. It is meant to verify the pipeline, not to produce final numbers.
 
 ```bash
 uv run --extra train filler-benchmark \
-  --mode smoke \
-  --progress lines
+  --profile smoke \
+  --run-name smoke-check
 ```
 
 Useful faster debug command:
@@ -48,14 +51,14 @@ Full mode removes the smoke limits unless you pass explicit limits. This can tak
 
 ```bash
 uv run --extra train filler-benchmark \
-  --mode full \
-  --epochs 30 \
-  --batch-size 32 \
-  --learning-rate 0.001 \
-  --early-stopping-patience 5 \
-  --device auto \
-  --progress lines
+  --profile report \
+  --run-name final-benchmark
 ```
+
+Use `--epochs X` with `--profile report` when you want a specific epoch budget.
+The default training configuration without a profile is still plain Adam with no
+weight decay and no scheduler. The `report` profile opts into AdamW, weight
+decay, plateau scheduling, early stopping, and three seeds.
 
 Early stopping is disabled unless `--early-stopping-patience` is set. When it is
 enabled, every variant uses the same patience and `--min-delta` settings, and
@@ -70,11 +73,9 @@ Use a fixed run name when you want stable paths for report references:
 
 ```bash
 uv run --extra train filler-benchmark \
-  --mode full \
+  --profile report \
   --run-name final-benchmark \
-  --epochs 30 \
-  --early-stopping-patience 5 \
-  --device auto
+  --epochs 30
 ```
 
 ## Outputs
@@ -84,15 +85,16 @@ Each run writes to `reports/benchmarks/<run-id>/`, which is ignored by git.
 Important files:
 
 - `config.json`: command, seed, split, limits, thresholds, manifest hash, and model settings.
-- `summary_metrics.csv` and `summary_metrics.json`: side-by-side variant comparison.
+- `summary_metrics.csv` and `summary_metrics.json`: seed-level side-by-side variant comparison.
+- `aggregate_metrics.csv` and `aggregate_metrics.json`: mean and standard deviation by variant across seeds.
 - `architecture_summary.csv` and `architecture_summary.json`: labels, input shape, parameter count, and model structure.
 - `source_label_distribution.csv`: distribution for the evaluated split.
-- `variants/<variant>/summary.json`: per-variant headline metrics.
-- `variants/<variant>/live_metrics.json`: full live-like metric payload.
-- `variants/<variant>/live_confusion.csv`: binary live-window confusion matrix.
-- `variants/<variant>/threshold_sweep.csv`: precision, recall, F1, and false positives per hour by threshold.
-- `variants/<variant>/source_breakdown.csv`: errors by target/source label.
-- `variants/<variant>/runtime.csv`: throughput and latency measurements per evaluated episode.
+- `variants/<variant>/summary.json`: per-variant headline metrics for a single-seed run.
+- `variants/<variant>/seed-<seed>/summary.json`: per-variant headline metrics for a multi-seed run.
+- `variants/<variant>/live_metrics.json` or `variants/<variant>/seed-<seed>/live_metrics.json`: full live-like metric payload.
+- `variants/<variant>/threshold_sweep.csv` or `variants/<variant>/seed-<seed>/threshold_sweep.csv`: precision, recall, F1, and false positives per hour by threshold.
+- `variants/<variant>/source_breakdown.csv` or `variants/<variant>/seed-<seed>/source_breakdown.csv`: errors by target/source label.
+- `variants/<variant>/runtime.csv` or `variants/<variant>/seed-<seed>/runtime.csv`: throughput and latency measurements per evaluated episode.
 - `plots/*.png` and `plots/*.svg`: report-ready matplotlib figures when plots are enabled.
 
 The live-like metrics are stricter than centered clip evaluation. A positive window is any 1 second window that overlaps a filler annotation. Event metrics apply the filler threshold and cooldown, then greedily match predictions to annotated filler events within the configured tolerance.

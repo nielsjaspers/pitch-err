@@ -90,6 +90,23 @@ large the filler F1 gap must be before accuracy is no longer treated as a
 tie-breaker. The exported model is still the best validation checkpoint, not the
 last completed epoch.
 
+The default optimizer path is unchanged: `Adam`, no weight decay, and no scheduler.
+For `strong_cnn` experiments, use explicit regularization and scheduler knobs:
+
+```bash
+uv run filler-train \
+  --variant strong_cnn \
+  --manifest data/processed/manifest.csv \
+  --runs-dir runs \
+  --epochs 50 \
+  --optimizer adamw \
+  --weight-decay 0.0001 \
+  --lr-scheduler plateau \
+  --lr-patience 3 \
+  --lr-factor 0.5 \
+  --early-stopping-patience 8
+```
+
 Training runs on CPU by default. On Apple Silicon, pass `--device mps` to train on
 the local GPU, or `--device auto` to prefer MPS, then CUDA, then CPU. The saved
 TorchScript artifact is exported on CPU so it can still run on Raspberry Pi.
@@ -139,22 +156,24 @@ The benchmark suite trains and compares `baseline3`, `binary`, and `strong_cnn`,
 
 ```bash
 uv run --extra train filler-benchmark \
-  --mode smoke \
-  --progress lines
+  --profile smoke \
+  --run-name smoke-check
 ```
 
-Full report run:
+Run all models for a chosen epoch count with report-style defaults:
 
 ```bash
 uv run --extra train filler-benchmark \
-  --mode full \
-  --epochs 30 \
-  --early-stopping-patience 5 \
-  --device auto \
-  --progress lines
+  --profile report \
+  --run-name report-X-epochs \
+  --epochs X
 ```
 
-Outputs are written under `reports/benchmarks/<run-id>/` and are ignored by git. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the generated CSV/JSON/PNG/SVG layout and the limitations of smoke-mode metrics.
+Outputs are written under `reports/benchmarks/<run-id>/` and are ignored by git.
+See [`docs/TRAINING_AND_BENCHMARKING.md`](docs/TRAINING_AND_BENCHMARKING.md)
+for profiles, model export paths, generated CSV/JSON/PNG/SVG files, and how to
+read the results. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the
+benchmark output reference.
 
 ## File inference
 

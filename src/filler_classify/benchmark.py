@@ -33,7 +33,73 @@ from .model import (
     load_labels,
 )
 from .run_tracking import file_sha256, unique_run_dir, write_json
-from .train import DEVICE_CHOICES, PROGRESS_MODES, train
+from .train import DEVICE_CHOICES, LR_SCHEDULER_CHOICES, OPTIMIZER_CHOICES, PROGRESS_MODES, train
+
+
+PROFILE_CHOICES = ("smoke", "quick", "report")
+BENCHMARK_PROFILES: dict[str, dict[str, Any]] = {
+    "smoke": {
+        "mode": "smoke",
+        "epochs": 1,
+        "train_limit": 96,
+        "validation_limit": 48,
+        "eval_episode_limit": 1,
+        "eval_window_limit": 80,
+        "seed": 13,
+        "progress": "lines",
+    },
+    "quick": {
+        "mode": "smoke",
+        "epochs": 3,
+        "train_limit": 2048,
+        "validation_limit": 512,
+        "eval_episode_limit": 2,
+        "eval_window_limit": 2000,
+        "optimizer": "adamw",
+        "weight_decay": 0.0001,
+        "lr_scheduler": "plateau",
+        "lr_patience": 2,
+        "lr_factor": 0.5,
+        "early_stopping_patience": 3,
+        "seed": 13,
+        "progress": "lines",
+    },
+    "report": {
+        "mode": "full",
+        "epochs": 30,
+        "seeds": [13, 37, 101],
+        "optimizer": "adamw",
+        "weight_decay": 0.0001,
+        "lr_scheduler": "plateau",
+        "lr_patience": 3,
+        "lr_factor": 0.5,
+        "early_stopping_patience": 5,
+        "device": "auto",
+        "progress": "lines",
+    },
+}
+PROFILE_OPTION_FIELDS = {
+    "mode": "mode",
+    "epochs": "epochs",
+    "train-limit": "train_limit",
+    "validation-limit": "validation_limit",
+    "eval-episode-limit": "eval_episode_limit",
+    "eval-window-limit": "eval_window_limit",
+    "optimizer": "optimizer",
+    "weight-decay": "weight_decay",
+    "lr-scheduler": "lr_scheduler",
+    "lr-patience": "lr_patience",
+    "lr-factor": "lr_factor",
+    "min-lr": "min_lr",
+    "early-stopping-patience": "early_stopping_patience",
+    "min-delta": "min_delta",
+    "seed": "seed",
+    "seeds": "seeds",
+    "device": "device",
+    "progress": "progress",
+    "batch-size": "batch_size",
+    "learning-rate": "learning_rate",
+}
 
 
 @dataclass(frozen=True)
@@ -410,6 +476,7 @@ def plot_outputs(
     plots_dir.mkdir(parents=True, exist_ok=True)
 
     for result in variant_results:
+        label = result.get("run_label", result["variant"])
         history = result["history"]
         if history:
             epochs = [row["epoch"] for row in history]
@@ -427,11 +494,11 @@ def plot_outputs(
             )
             plt.xlabel("Epoch")
             plt.ylabel("Score / loss")
-            plt.title(f"Training curves: {result['variant']}")
+            plt.title(f"Training curves: {label}")
             plt.legend()
             plt.tight_layout()
-            plt.savefig(plots_dir / f"{result['variant']}_training_curves.png", dpi=160)
-            plt.savefig(plots_dir / f"{result['variant']}_training_curves.svg")
+            plt.savefig(plots_dir / f"{label}_training_curves.png", dpi=160)
+            plt.savefig(plots_dir / f"{label}_training_curves.svg")
             plt.close()
 
         confusion = np.array(result["window_confusion"], dtype=np.int64)
@@ -442,14 +509,14 @@ def plot_outputs(
         plt.yticks(range(len(labels)), labels)
         plt.xlabel("Predicted")
         plt.ylabel("Actual")
-        plt.title(f"Live-window confusion: {result['variant']}")
+        plt.title(f"Live-window confusion: {label}")
         for y in range(confusion.shape[0]):
             for x in range(confusion.shape[1]):
                 plt.text(x, y, str(int(confusion[y, x])), ha="center", va="center")
         plt.colorbar(fraction=0.046, pad=0.04)
         plt.tight_layout()
-        plt.savefig(plots_dir / f"{result['variant']}_live_confusion.png", dpi=160)
-        plt.savefig(plots_dir / f"{result['variant']}_live_confusion.svg")
+        plt.savefig(plots_dir / f"{label}_live_confusion.png", dpi=160)
+        plt.savefig(plots_dir / f"{label}_live_confusion.svg")
         plt.close()
 
         sweep = result["threshold_sweep"]
@@ -460,11 +527,11 @@ def plot_outputs(
         plt.xlabel("Filler threshold")
         plt.ylabel("Score")
         plt.ylim(0, 1)
-        plt.title(f"Threshold sweep: {result['variant']}")
+        plt.title(f"Threshold sweep: {label}")
         plt.legend()
         plt.tight_layout()
-        plt.savefig(plots_dir / f"{result['variant']}_threshold_sweep.png", dpi=160)
-        plt.savefig(plots_dir / f"{result['variant']}_threshold_sweep.svg")
+        plt.savefig(plots_dir / f"{label}_threshold_sweep.png", dpi=160)
+        plt.savefig(plots_dir / f"{label}_threshold_sweep.svg")
         plt.close()
 
     metric_names = ["window_filler_f1", "event_filler_f1"]
@@ -474,7 +541,7 @@ def plot_outputs(
     for offset, metric in enumerate(metric_names):
         values = [result["summary"][metric] for result in variant_results]
         plt.bar(x + (offset - 0.5) * width, values, width, label=metric)
-    plt.xticks(x, [result["variant"] for result in variant_results])
+    plt.xticks(x, [result.get("run_label", result["variant"]) for result in variant_results])
     plt.ylim(0, 1)
     plt.ylabel("F1")
     plt.title("Variant F1 comparison")
@@ -486,7 +553,7 @@ def plot_outputs(
 
     plt.figure(figsize=(7, 4))
     plt.bar(
-        [result["variant"] for result in variant_results],
+        [result.get("run_label", result["variant"]) for result in variant_results],
         [result["summary"]["event_false_positives_per_hour"] for result in variant_results],
     )
     plt.ylabel("False positives per hour")
@@ -498,7 +565,7 @@ def plot_outputs(
 
     plt.figure(figsize=(7, 4))
     plt.bar(
-        [result["variant"] for result in variant_results],
+        [result.get("run_label", result["variant"]) for result in variant_results],
         [result["summary"]["windows_per_second"] for result in variant_results],
     )
     plt.ylabel("Windows per second")
@@ -621,6 +688,70 @@ def ensure_manifest(manifest_path: Path, dataset_root: Path) -> None:
     write_manifest(rows, manifest_path)
 
 
+def aggregate_summary_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_variant: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_variant[row["variant"]].append(row)
+
+    aggregate_rows: list[dict[str, Any]] = []
+    for variant, variant_rows in sorted(by_variant.items()):
+        aggregate: dict[str, Any] = {
+            "variant": variant,
+            "seeds": len(variant_rows),
+            "seed_values": ",".join(str(row["seed"]) for row in variant_rows),
+        }
+        numeric_keys = sorted(
+            key
+            for key, value in variant_rows[0].items()
+            if key != "seed" and type(value) in {int, float}
+        )
+        for key in numeric_keys:
+            values = np.array([float(row[key]) for row in variant_rows], dtype=np.float64)
+            aggregate[f"{key}_mean"] = float(values.mean())
+            aggregate[f"{key}_std"] = float(values.std())
+        aggregate_rows.append(aggregate)
+    return aggregate_rows
+
+
+def _variant_seed_dir(run_dir: Path, variant: str, seed: int, *, multi_seed: bool) -> Path:
+    variant_dir = run_dir / "variants" / variant
+    if multi_seed:
+        return variant_dir / f"seed-{seed}"
+    return variant_dir
+
+
+def _run_label(variant: str, seed: int, *, multi_seed: bool) -> str:
+    if multi_seed:
+        return f"{variant}_seed{seed}"
+    return variant
+
+
+def _provided_option_names(argv: list[str] | None) -> set[str]:
+    tokens = sys.argv[1:] if argv is None else argv
+    names: set[str] = set()
+    for token in tokens:
+        if not token.startswith("--"):
+            continue
+        option = token[2:].split("=", maxsplit=1)[0]
+        names.add(option)
+    return names
+
+
+def apply_profile(args: argparse.Namespace, provided_options: set[str]) -> argparse.Namespace:
+    if args.profile is None:
+        return args
+    profile = BENCHMARK_PROFILES[args.profile]
+    provided_fields = {
+        PROFILE_OPTION_FIELDS[option]
+        for option in provided_options
+        if option in PROFILE_OPTION_FIELDS
+    }
+    for field, value in profile.items():
+        if field not in provided_fields:
+            setattr(args, field, value)
+    return args
+
+
 def run_benchmark(args: argparse.Namespace) -> Path:
     if not args.skip_plots:
         require_matplotlib()
@@ -651,8 +782,11 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     ensure_manifest(args.manifest, args.dataset_root)
 
     thresholds = args.thresholds or default_thresholds()
+    seeds = args.seeds or [args.seed]
+    multi_seed = len(seeds) > 1
     config = {
         "command": " ".join(sys.argv),
+        "profile": args.profile,
         "mode": mode,
         "manifest": str(args.manifest),
         "manifest_sha256": file_sha256(args.manifest),
@@ -670,8 +804,15 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         "cooldown_seconds": args.cooldown_seconds,
         "event_tolerance_seconds": args.event_tolerance_seconds,
         "seed": args.seed,
+        "seeds": seeds,
         "batch_size": args.batch_size,
         "learning_rate": args.learning_rate,
+        "optimizer": args.optimizer,
+        "weight_decay": args.weight_decay,
+        "lr_scheduler": args.lr_scheduler,
+        "lr_scheduler_patience": args.lr_patience,
+        "lr_scheduler_factor": args.lr_factor,
+        "min_lr": args.min_lr,
         "device": args.device,
         "early_stopping_patience": args.early_stopping_patience,
         "early_stopping_min_delta": args.min_delta,
@@ -705,92 +846,110 @@ def run_benchmark(args: argparse.Namespace) -> Path:
 
     variant_results: list[dict[str, Any]] = []
     for variant in args.variants:
-        variant_dir = run_dir / "variants" / variant
-        model_path = variant_dir / "artifacts" / "best.pt"
-        model_name = f"filler-{variant}"
-        result = train(
-            args.manifest,
-            model_path,
-            limit=train_limit,
-            validation_limit=validation_limit,
-            epochs=epochs,
-            batch_size=args.batch_size,
-            learning_rate=args.learning_rate,
-            seed=args.seed,
-            feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
-            run_dir=variant_dir,
-            run_id=variant,
-            purpose=f"benchmark-{mode}",
-            dataset_name="PodcastFillers",
-            dataset_scope=f"{mode}-clips",
-            model_name=model_name,
-            model_variant=variant,
-            notes=f"Benchmark suite run at {run_dir}",
-            progress=args.progress,
-            device=args.device,
-            early_stopping_patience=args.early_stopping_patience,
-            early_stopping_min_delta=args.min_delta,
-        )
-        live = evaluate_variant_live(
-            model_path=model_path,
-            dataset_root=args.dataset_root,
-            split=args.eval_split,
-            threshold=args.filler_threshold,
-            thresholds=thresholds,
-            hop_seconds=args.hop_seconds,
-            cooldown_seconds=args.cooldown_seconds,
-            event_tolerance_seconds=args.event_tolerance_seconds,
-            episode_limit=episode_limit,
-            max_windows=max_windows,
-        )
-        variant_dir.mkdir(parents=True, exist_ok=True)
-        write_json(variant_dir / "live_metrics.json", live)
-        write_csv(variant_dir / "threshold_sweep.csv", live["threshold_sweep"])
-        write_csv(variant_dir / "source_breakdown.csv", live["source_breakdown"])
-        write_csv(variant_dir / "runtime.csv", live["runtime"])
-        write_csv(variant_dir / "matched_events.csv", live["matched_events"])
-        write_confusion_csv(
-            variant_dir / "live_confusion.csv",
-            np.array(live["window_confusion"], dtype=np.int64),
-            ["non_filler", "filler"],
-        )
+        for seed in seeds:
+            variant_dir = _variant_seed_dir(run_dir, variant, seed, multi_seed=multi_seed)
+            model_path = variant_dir / "artifacts" / "best.pt"
+            model_name = f"filler-{variant}"
+            run_label = _run_label(variant, seed, multi_seed=multi_seed)
+            result = train(
+                args.manifest,
+                model_path,
+                limit=train_limit,
+                validation_limit=validation_limit,
+                epochs=epochs,
+                batch_size=args.batch_size,
+                learning_rate=args.learning_rate,
+                optimizer_name=args.optimizer,
+                weight_decay=args.weight_decay,
+                lr_scheduler=args.lr_scheduler,
+                lr_scheduler_patience=args.lr_patience,
+                lr_scheduler_factor=args.lr_factor,
+                min_lr=args.min_lr,
+                seed=seed,
+                feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
+                run_dir=variant_dir,
+                run_id=run_label,
+                purpose=f"benchmark-{mode}",
+                dataset_name="PodcastFillers",
+                dataset_scope=f"{mode}-clips",
+                model_name=model_name,
+                model_variant=variant,
+                notes=f"Benchmark suite run at {run_dir}",
+                progress=args.progress,
+                device=args.device,
+                early_stopping_patience=args.early_stopping_patience,
+                early_stopping_min_delta=args.min_delta,
+            )
+            live = evaluate_variant_live(
+                model_path=model_path,
+                dataset_root=args.dataset_root,
+                split=args.eval_split,
+                threshold=args.filler_threshold,
+                thresholds=thresholds,
+                hop_seconds=args.hop_seconds,
+                cooldown_seconds=args.cooldown_seconds,
+                event_tolerance_seconds=args.event_tolerance_seconds,
+                episode_limit=episode_limit,
+                max_windows=max_windows,
+            )
+            variant_dir.mkdir(parents=True, exist_ok=True)
+            write_json(variant_dir / "live_metrics.json", live)
+            write_csv(variant_dir / "threshold_sweep.csv", live["threshold_sweep"])
+            write_csv(variant_dir / "source_breakdown.csv", live["source_breakdown"])
+            write_csv(variant_dir / "runtime.csv", live["runtime"])
+            write_csv(variant_dir / "matched_events.csv", live["matched_events"])
+            write_confusion_csv(
+                variant_dir / "live_confusion.csv",
+                np.array(live["window_confusion"], dtype=np.int64),
+                ["non_filler", "filler"],
+            )
 
-        summary = {
-            "variant": variant,
-            "model_path": str(model_path),
-            "train_rows": result.train_rows,
-            "validation_rows": result.validation_rows,
-            "epochs_completed": result.epochs_completed,
-            "best_epoch": result.best_epoch,
-            "stopped_early": result.stopped_early,
-            "validation_filler_f1": class_metric(result.best_metrics, "filler", "f1"),
-            "validation_accuracy": result.best_metrics["accuracy"],
-            "window_filler_precision": class_metric(live["window_metrics"], "filler", "precision"),
-            "window_filler_recall": class_metric(live["window_metrics"], "filler", "recall"),
-            "window_filler_f1": class_metric(live["window_metrics"], "filler", "f1"),
-            "event_filler_precision": live["event_metrics"]["precision"],
-            "event_filler_recall": live["event_metrics"]["recall"],
-            "event_filler_f1": live["event_metrics"]["f1"],
-            "event_false_positives_per_hour": live["event_metrics"]["false_positives_per_hour"],
-            "windows_per_second": sum(row["windows"] for row in live["runtime"])
-            / max(sum(row["inference_seconds"] for row in live["runtime"]), 1e-12),
-            "evaluated_audio_seconds": live["evaluated_audio_seconds"],
-            "window_count": live["window_count"],
-        }
-        write_json(variant_dir / "summary.json", summary)
-        variant_results.append(
-            {
+            summary = {
                 "variant": variant,
-                "history": result.history,
-                "threshold_sweep": live["threshold_sweep"],
-                "window_confusion": live["window_confusion"],
-                "summary": summary,
+                "seed": seed,
+                "run_label": run_label,
+                "model_path": str(model_path),
+                "train_rows": result.train_rows,
+                "validation_rows": result.validation_rows,
+                "epochs_completed": result.epochs_completed,
+                "best_epoch": result.best_epoch,
+                "stopped_early": result.stopped_early,
+                "validation_filler_f1": class_metric(result.best_metrics, "filler", "f1"),
+                "validation_accuracy": result.best_metrics["accuracy"],
+                "window_filler_precision": class_metric(
+                    live["window_metrics"], "filler", "precision"
+                ),
+                "window_filler_recall": class_metric(live["window_metrics"], "filler", "recall"),
+                "window_filler_f1": class_metric(live["window_metrics"], "filler", "f1"),
+                "event_filler_precision": live["event_metrics"]["precision"],
+                "event_filler_recall": live["event_metrics"]["recall"],
+                "event_filler_f1": live["event_metrics"]["f1"],
+                "event_false_positives_per_hour": live["event_metrics"][
+                    "false_positives_per_hour"
+                ],
+                "windows_per_second": sum(row["windows"] for row in live["runtime"])
+                / max(sum(row["inference_seconds"] for row in live["runtime"]), 1e-12),
+                "evaluated_audio_seconds": live["evaluated_audio_seconds"],
+                "window_count": live["window_count"],
             }
-        )
+            write_json(variant_dir / "summary.json", summary)
+            variant_results.append(
+                {
+                    "variant": variant,
+                    "run_label": run_label,
+                    "history": result.history,
+                    "threshold_sweep": live["threshold_sweep"],
+                    "window_confusion": live["window_confusion"],
+                    "summary": summary,
+                }
+            )
 
     summary_rows = [result["summary"] for result in variant_results]
     write_csv(run_dir / "summary_metrics.csv", summary_rows)
     write_json(run_dir / "summary_metrics.json", summary_rows)
+    aggregate_rows = aggregate_summary_rows(summary_rows)
+    write_csv(run_dir / "aggregate_metrics.csv", aggregate_rows)
+    write_json(run_dir / "aggregate_metrics.json", aggregate_rows)
     write_json(run_dir / "variant_results.json", variant_results)
     if not args.skip_plots:
         plot_outputs(run_dir, variant_results, distribution_rows)
@@ -806,6 +965,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path, default=Paths().manifest)
     parser.add_argument("--output-root", type=Path, default=Path("reports/benchmarks"))
     parser.add_argument("--run-name")
+    parser.add_argument("--profile", choices=PROFILE_CHOICES)
     parser.add_argument("--mode", choices=("smoke", "full"), default="smoke")
     parser.add_argument(
         "--variants",
@@ -828,11 +988,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--min-delta",
         type=float,
         default=0.0,
-        help="Minimum validation filler F1 gap before accuracy is no longer treated as a tie-breaker.",
+        help=(
+            "Minimum validation filler F1 gap before accuracy is no longer treated "
+            "as a tie-breaker."
+        ),
     )
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--optimizer", choices=OPTIMIZER_CHOICES, default="adam")
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--lr-scheduler", choices=LR_SCHEDULER_CHOICES, default="none")
+    parser.add_argument("--lr-patience", type=int, default=3)
+    parser.add_argument("--lr-factor", type=float, default=0.5)
+    parser.add_argument("--min-lr", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=13)
+    parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--device", choices=DEVICE_CHOICES, default="cpu")
     parser.add_argument("--progress", choices=PROGRESS_MODES, default="auto")
     parser.add_argument(
@@ -847,7 +1017,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--event-tolerance-seconds", type=float, default=1.0)
     parser.add_argument("--thresholds", type=float, nargs="+")
     parser.add_argument("--skip-plots", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    return apply_profile(args, _provided_option_names(argv))
 
 
 def main(argv: list[str] | None = None) -> int:

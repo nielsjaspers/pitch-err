@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,38 @@ from filler_classify.benchmark import (
 )
 from filler_classify.events import Prediction
 from filler_classify.metrics import class_metric
+
+
+def test_benchmark_profile_sets_defaults_but_keeps_explicit_overrides() -> None:
+    args = parse_args(["--profile", "quick", "--epochs", "5"])
+
+    assert args.profile == "quick"
+    assert args.mode == "smoke"
+    assert args.epochs == 5
+    assert args.train_limit == 2048
+    assert args.validation_limit == 512
+    assert args.eval_episode_limit == 2
+    assert args.eval_window_limit == 2000
+    assert args.optimizer == "adamw"
+    assert args.lr_scheduler == "plateau"
+    assert args.early_stopping_patience == 3
+
+
+def test_report_profile_sets_multi_seed_full_benchmark_defaults() -> None:
+    args = parse_args(["--profile", "report", "--run-name", "final"])
+
+    assert args.mode == "full"
+    assert args.run_name == "final"
+    assert args.epochs == 30
+    assert args.train_limit is None
+    assert args.validation_limit is None
+    assert args.eval_episode_limit is None
+    assert args.eval_window_limit is None
+    assert args.seeds == [13, 37, 101]
+    assert args.optimizer == "adamw"
+    assert args.weight_decay == 0.0001
+    assert args.lr_scheduler == "plateau"
+    assert args.device == "auto"
 
 
 def test_window_truth_prefers_filler_overlap_over_other_labels() -> None:
@@ -106,13 +139,13 @@ def test_matplotlib_error_is_actionable_when_dependency_is_missing() -> None:
         assert "uv sync --extra train" in str(exc)
 
 
-def test_benchmark_passes_early_stopping_settings_to_training(monkeypatch, tmp_path) -> None:
+def test_benchmark_passes_training_settings_to_each_seed(monkeypatch, tmp_path) -> None:
     manifest = tmp_path / "manifest.csv"
     manifest.write_text("header\n", encoding="utf-8")
-    captured_train_kwargs = {}
+    captured_train_kwargs = []
 
     def fake_train(*_args, **kwargs):
-        captured_train_kwargs.update(kwargs)
+        captured_train_kwargs.append(kwargs)
         return SimpleNamespace(
             train_rows=10,
             validation_rows=4,
@@ -183,6 +216,21 @@ def test_benchmark_passes_early_stopping_settings_to_training(monkeypatch, tmp_p
             "3",
             "--min-delta",
             "0.02",
+            "--optimizer",
+            "adamw",
+            "--weight-decay",
+            "0.0001",
+            "--lr-scheduler",
+            "plateau",
+            "--lr-patience",
+            "2",
+            "--lr-factor",
+            "0.25",
+            "--min-lr",
+            "0.00001",
+            "--seeds",
+            "13",
+            "37",
             "--skip-plots",
         ]
     )
@@ -190,5 +238,22 @@ def test_benchmark_passes_early_stopping_settings_to_training(monkeypatch, tmp_p
     run_dir = run_benchmark(args)
 
     assert run_dir == tmp_path / "reports" / "run"
-    assert captured_train_kwargs["early_stopping_patience"] == 3
-    assert captured_train_kwargs["early_stopping_min_delta"] == 0.02
+    assert [kwargs["seed"] for kwargs in captured_train_kwargs] == [13, 37]
+    assert {kwargs["run_id"] for kwargs in captured_train_kwargs} == {
+        "baseline3_seed13",
+        "baseline3_seed37",
+    }
+    for kwargs in captured_train_kwargs:
+        assert kwargs["early_stopping_patience"] == 3
+        assert kwargs["early_stopping_min_delta"] == 0.02
+        assert kwargs["optimizer_name"] == "adamw"
+        assert kwargs["weight_decay"] == 0.0001
+        assert kwargs["lr_scheduler"] == "plateau"
+        assert kwargs["lr_scheduler_patience"] == 2
+        assert kwargs["lr_scheduler_factor"] == 0.25
+        assert kwargs["min_lr"] == 0.00001
+
+    aggregate = json.loads((run_dir / "aggregate_metrics.json").read_text(encoding="utf-8"))
+    assert aggregate[0]["variant"] == "baseline3"
+    assert aggregate[0]["seeds"] == 2
+    assert aggregate[0]["validation_filler_f1_mean"] == 0.7

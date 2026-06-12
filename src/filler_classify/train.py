@@ -47,6 +47,8 @@ DATASET_NAME = "pfclips-v1"
 FEATURE_TYPE = "log_mel"
 PROGRESS_MODES = ("auto", "bar", "lines", "none")
 DEVICE_CHOICES = ("cpu", "auto", "mps", "cuda")
+OPTIMIZER_CHOICES = ("adam", "adamw")
+LR_SCHEDULER_CHOICES = ("none", "plateau")
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,12 @@ class TrainingConfig:
     limit: int | None
     seed: int
     learning_rate: float
+    optimizer: str
+    weight_decay: float
+    lr_scheduler: str
+    lr_scheduler_patience: int
+    lr_scheduler_factor: float
+    min_lr: float
     batch_size: int
     device: str
     feature_type: str
@@ -409,6 +417,55 @@ def _is_better_validation_score(
     return float(candidate_metrics["accuracy"]) > float(best_metrics["accuracy"])
 
 
+def _build_optimizer(
+    model: Any,
+    *,
+    optimizer_name: str,
+    learning_rate: float,
+    weight_decay: float,
+) -> Any:
+    torch = import_torch()
+    if optimizer_name == "adam":
+        return torch.optim.Adam(
+            model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay,
+        )
+    if optimizer_name == "adamw":
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay,
+        )
+    raise ValueError(f"Unsupported optimizer: {optimizer_name}")
+
+
+def _build_lr_scheduler(
+    optimizer: Any,
+    *,
+    scheduler_name: str,
+    patience: int,
+    factor: float,
+    min_lr: float,
+) -> Any | None:
+    if scheduler_name == "none":
+        return None
+    if scheduler_name == "plateau":
+        torch = import_torch()
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="max",
+            patience=patience,
+            factor=factor,
+            min_lr=min_lr,
+        )
+    raise ValueError(f"Unsupported LR scheduler: {scheduler_name}")
+
+
+def _optimizer_learning_rate(optimizer: Any) -> float:
+    return float(optimizer.param_groups[0]["lr"])
+
+
 def _trace_model_to_path(
     model: Any,
     output_path: Path,
@@ -439,6 +496,12 @@ def _build_training_config(
     limit: int | None,
     seed: int,
     learning_rate: float,
+    optimizer: str,
+    weight_decay: float,
+    lr_scheduler: str,
+    lr_scheduler_patience: int,
+    lr_scheduler_factor: float,
+    min_lr: float,
     batch_size: int,
     device: str,
     feature_cache_dir: Path | None,
@@ -461,6 +524,12 @@ def _build_training_config(
         limit=limit,
         seed=seed,
         learning_rate=learning_rate,
+        optimizer=optimizer,
+        weight_decay=weight_decay,
+        lr_scheduler=lr_scheduler,
+        lr_scheduler_patience=lr_scheduler_patience,
+        lr_scheduler_factor=lr_scheduler_factor,
+        min_lr=min_lr,
         batch_size=batch_size,
         device=device,
         feature_type=FEATURE_TYPE,
@@ -485,6 +554,12 @@ def train(
     epochs: int = 5,
     batch_size: int = 32,
     learning_rate: float = 1e-3,
+    optimizer_name: str = "adam",
+    weight_decay: float = 0.0,
+    lr_scheduler: str = "none",
+    lr_scheduler_patience: int = 3,
+    lr_scheduler_factor: float = 0.5,
+    min_lr: float = 0.0,
     seed: int = 13,
     feature_cache_dir: Path | None = Path("data/processed/feature_cache"),
     run_dir: Path | None = None,
@@ -505,6 +580,18 @@ def train(
         raise ValueError("--early-stopping-patience must be at least 1.")
     if early_stopping_min_delta < 0:
         raise ValueError("--min-delta must be non-negative.")
+    if optimizer_name not in OPTIMIZER_CHOICES:
+        raise ValueError(f"--optimizer must be one of {OPTIMIZER_CHOICES}.")
+    if weight_decay < 0:
+        raise ValueError("--weight-decay must be non-negative.")
+    if lr_scheduler not in LR_SCHEDULER_CHOICES:
+        raise ValueError(f"--lr-scheduler must be one of {LR_SCHEDULER_CHOICES}.")
+    if lr_scheduler_patience < 0:
+        raise ValueError("--lr-patience must be non-negative.")
+    if not 0.0 < lr_scheduler_factor < 1.0:
+        raise ValueError("--lr-factor must be greater than 0 and less than 1.")
+    if min_lr < 0:
+        raise ValueError("--min-lr must be non-negative.")
     resolved_device = resolve_training_device(device, torch)
     random.seed(seed)
     np.random.seed(seed)
@@ -534,7 +621,19 @@ def train(
         model_variant=model_variant,
     )
     model = build_model(model_variant, num_classes=len(labels)).to(resolved_device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    optimizer = _build_optimizer(
+        model,
+        optimizer_name=optimizer_name,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+    )
+    scheduler = _build_lr_scheduler(
+        optimizer,
+        scheduler_name=lr_scheduler,
+        patience=lr_scheduler_patience,
+        factor=lr_scheduler_factor,
+        min_lr=min_lr,
+    )
     loss_fn = torch.nn.CrossEntropyLoss()
     best_state_dict: dict[str, Any] | None = None
     best_metrics: dict[str, Any] | None = None
@@ -557,6 +656,12 @@ def train(
         limit=limit,
         seed=seed,
         learning_rate=learning_rate,
+        optimizer=optimizer_name,
+        weight_decay=weight_decay,
+        lr_scheduler=lr_scheduler,
+        lr_scheduler_patience=lr_scheduler_patience,
+        lr_scheduler_factor=lr_scheduler_factor,
+        min_lr=min_lr,
         batch_size=batch_size,
         device=resolved_device,
         feature_cache_dir=feature_cache_dir,
@@ -646,15 +751,25 @@ def train(
                 best_metrics = validation_metrics
                 best_epoch = epoch + 1
                 _trace_model_to_path(model, output_path, normalization, labels)
+            scheduler_metric = class_metric(validation_metrics, "filler", "f1")
+            if scheduler is not None:
+                scheduler.step(scheduler_metric)
             stopped_now = early_stopping.update(epoch=epoch + 1, is_improvement=is_best)
             epoch_metrics = {
                 "epoch": epoch + 1,
                 "train_loss": train_loss,
+                "learning_rate": _optimizer_learning_rate(optimizer),
                 "validation": validation_metrics,
                 "is_best": is_best,
                 "best_epoch": best_epoch,
                 "best_filler_f1": class_metric(best_metrics, "filler", "f1"),
             }
+            if scheduler is not None:
+                epoch_metrics["lr_scheduler"] = {
+                    "name": lr_scheduler,
+                    "metric": "validation_filler_f1",
+                    "metric_value": scheduler_metric,
+                }
             if early_stopping.enabled:
                 epoch_metrics["early_stopping"] = early_stopping.history_payload(
                     stopped=stopped_now
@@ -899,10 +1014,19 @@ def main(argv: list[str] | None = None) -> int:
         "--min-delta",
         type=float,
         default=0.0,
-        help="Minimum validation filler F1 gap before accuracy is no longer treated as a tie-breaker.",
+        help=(
+            "Minimum validation filler F1 gap before accuracy is no longer treated "
+            "as a tie-breaker."
+        ),
     )
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--optimizer", choices=OPTIMIZER_CHOICES, default="adam")
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--lr-scheduler", choices=LR_SCHEDULER_CHOICES, default="none")
+    parser.add_argument("--lr-patience", type=int, default=3)
+    parser.add_argument("--lr-factor", type=float, default=0.5)
+    parser.add_argument("--min-lr", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument(
         "--device",
@@ -942,6 +1066,12 @@ def main(argv: list[str] | None = None) -> int:
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
+        optimizer_name=args.optimizer,
+        weight_decay=args.weight_decay,
+        lr_scheduler=args.lr_scheduler,
+        lr_scheduler_patience=args.lr_patience,
+        lr_scheduler_factor=args.lr_factor,
+        min_lr=args.min_lr,
         seed=args.seed,
         validation_limit=args.validation_limit,
         feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
