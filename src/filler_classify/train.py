@@ -49,6 +49,7 @@ PROGRESS_MODES = ("auto", "bar", "lines", "none")
 DEVICE_CHOICES = ("cpu", "auto", "mps", "cuda")
 OPTIMIZER_CHOICES = ("adam", "adamw")
 LR_SCHEDULER_CHOICES = ("none", "plateau")
+DEFAULT_RUNS_DIR = Path("reports/runs")
 
 
 @dataclass(frozen=True)
@@ -978,7 +979,7 @@ def resolve_run_paths(
         output_path = (
             resolved_run_dir / "artifacts" / "best.pt"
             if resolved_run_dir is not None
-            else Path("models/filler_cnn.pt")
+            else DEFAULT_RUNS_DIR / "manual" / "artifacts" / "best.pt"
         )
 
     return output_path, resolved_run_dir, run_id
@@ -988,7 +989,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train a small CNN on PodcastFillers clips.")
     parser.add_argument("--manifest", type=Path, default=Path("data/processed/manifest.csv"))
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--runs-dir", type=Path)
+    parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        help="Directory for durable training runs. Defaults to reports/runs.",
+    )
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--run-name")
     parser.add_argument("--purpose", default="train")
@@ -1042,11 +1047,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-feature-cache", action="store_true")
     args = parser.parse_args(argv)
+    if args.run_dir is not None and args.runs_dir is not None:
+        parser.error("Use either --run-dir or --runs-dir, not both.")
 
     output_path, run_dir, run_id = resolve_run_paths(
         output_path=args.output,
         run_dir=args.run_dir,
-        runs_dir=args.runs_dir,
+        runs_dir=(
+            args.runs_dir
+            if args.runs_dir is not None
+            else (None if args.run_dir is not None else DEFAULT_RUNS_DIR)
+        ),
         run_name=args.run_name,
         purpose=args.purpose,
         dataset_name=args.dataset_name,

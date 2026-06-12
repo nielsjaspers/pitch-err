@@ -1,10 +1,12 @@
 # Models
 
-Generated model artifacts belong here and should not be committed.
+This directory is only for manually copied or legacy model artifacts.
 
-Expected v1 files:
+Normal training and benchmark runs now write generated models under `reports/`:
 
 ```text
-models/filler_cnn.pt
-models/filler_cnn.pt.labels.json
+reports/runs/<run-id>/artifacts/best.pt
+reports/benchmarks/<run-id>/variants/<variant>/artifacts/best.pt
 ```
+
+Those generated artifacts are ignored by git.

@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
-from filler_classify.train import RunState, TrainingConfig, write_run_state
+from filler_classify.train import (
+    DEFAULT_RUNS_DIR,
+    RunState,
+    TrainingConfig,
+    resolve_run_paths,
+    write_run_state,
+)
 
 
 def test_write_run_state_persists_running_epoch_progress(tmp_path) -> None:
@@ -14,7 +21,7 @@ def test_write_run_state_persists_running_epoch_progress(tmp_path) -> None:
         dataset_scope="clips",
         manifest_path="manifest.csv",
         manifest_sha256="abc123",
-        output_path="runs/run/artifacts/best.pt",
+        output_path="reports/runs/run/artifacts/best.pt",
         epochs_requested=2,
         limit=8,
         seed=13,
@@ -73,3 +80,26 @@ def test_write_run_state_persists_running_epoch_progress(tmp_path) -> None:
         "metrics": {"accuracy": 0.75},
     }
     assert (tmp_path / "logs" / "train.jsonl").read_text(encoding="utf-8")
+
+
+def test_default_reports_runs_dir_writes_best_model_inside_run() -> None:
+    output_path, run_dir, run_id = resolve_run_paths(
+        output_path=None,
+        run_dir=None,
+        runs_dir=DEFAULT_RUNS_DIR,
+        run_name="smoke-run",
+        purpose="smoke",
+        dataset_name="pfclips-v1",
+        dataset_scope="clips",
+        model_name="filler-cnn-v1",
+        epochs=1,
+        learning_rate=0.001,
+        batch_size=32,
+        seed=13,
+        limit=8,
+        validation_limit=8,
+    )
+
+    assert run_id == "smoke-run"
+    assert run_dir == Path("reports/runs/smoke-run")
+    assert output_path == Path("reports/runs/smoke-run/artifacts/best.pt")

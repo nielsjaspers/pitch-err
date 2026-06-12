@@ -54,14 +54,13 @@ Train a quick smoke-test model:
 ```bash
 uv run filler-train \
   --manifest data/processed/manifest.csv \
-  --output models/filler_cnn.pt \
   --limit 256 \
   --epochs 1
 ```
 
-For live inference, use the model path you actually trained or copied into `models/`.
-The examples below use `models/longer_filler_cnn.pt` because that is the current README
-example, but the CLI only requires `--model` to point at a TorchScript model file.
+The command writes a durable run under `reports/runs/<run-id>/` by default. For
+live inference, use the `artifacts/best.pt` path from the run you want to deploy.
+The CLI only requires `--model` to point at a TorchScript model file.
 
 ## Pico Configuration
 
@@ -164,7 +163,7 @@ Start live inference after the laptop is receiving Pico audio:
 
 ```bash
 uv run filler-infer-live \
-  --model models/longer_filler_cnn.pt \
+  --model reports/runs/<run-id>/artifacts/best.pt \
   --listen-host 0.0.0.0 \
   --listen-port 5005 \
   --feedback-url udp://192.168.4.1:5006

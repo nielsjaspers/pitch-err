@@ -12,6 +12,25 @@ Use `filler-benchmark` when you want the complete workflow:
 `filler-train` is still useful for one-off model training. For model comparison
 and report output, prefer `filler-benchmark`.
 
+## Directory Model
+
+Generated training and benchmark artifacts live under `reports/`.
+
+```text
+reports/runs/<run-id>/          standalone filler-train runs
+reports/benchmarks/<run-id>/    train plus benchmark runs
+```
+
+The old split between top-level `runs/`, top-level `models/`, and `reports/`
+was confusing. Normal training now uses `reports/runs` by default, and
+benchmarks continue to use `reports/benchmarks`. Both layouts include model
+artifacts, metrics, logs, and configuration in the same run directory so partial
+progress survives interruptions.
+
+You can still pass `--output path/to/model.pt` or `--run-dir path/to/run` when
+you need a custom location, but the documented workflow keeps generated output
+under `reports/`.
+
 ## Prerequisites
 
 Install the training and plotting dependencies:
@@ -218,6 +237,12 @@ The plotter writes both `.png` and `.svg` files. If matplotlib is not available,
 rerun with `--skip-plots`; JSON and CSV outputs are still written.
 
 ## Model Exports
+
+Standalone `filler-train` writes its best model here by default:
+
+```text
+reports/runs/<run-id>/artifacts/best.pt
+```
 
 For a single-seed run, each best model export is here:
 

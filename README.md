@@ -56,12 +56,14 @@ Smoke test a small subset:
 ```bash
 uv run filler-train \
   --manifest data/processed/manifest.csv \
-  --output models/filler_cnn.pt \
   --limit 256 \
   --epochs 1
 ```
 
-Full training uses the same command without `--limit`. The exported artifact is TorchScript plus a sidecar JSON file with the label order.
+Full training uses the same command without `--limit`. By default, standalone
+training writes a durable run under `reports/runs/<run-id>/`. The exported model
+is `artifacts/best.pt` inside that run, with label and normalization sidecars
+next to it.
 
 Training variants are explicit:
 
@@ -79,7 +81,6 @@ longer improves, enable patience-based early stopping:
 ```bash
 uv run filler-train \
   --manifest data/processed/manifest.csv \
-  --runs-dir runs \
   --epochs 50 \
   --early-stopping-patience 5
 ```
@@ -97,7 +98,6 @@ For `strong_cnn` experiments, use explicit regularization and scheduler knobs:
 uv run filler-train \
   --variant strong_cnn \
   --manifest data/processed/manifest.csv \
-  --runs-dir runs \
   --epochs 50 \
   --optimizer adamw \
   --weight-decay 0.0001 \
@@ -116,7 +116,6 @@ Tracked training run:
 ```bash
 uv run filler-train \
   --manifest data/processed/manifest.csv \
-  --runs-dir runs \
   --purpose full \
   --dataset-scope clips \
   --epochs 50 \
@@ -145,7 +144,7 @@ or `none` to force a mode.
 ```bash
 uv run filler-evaluate \
   --manifest data/processed/manifest.csv \
-  --model models/filler_cnn.pt \
+  --model reports/runs/<run-id>/artifacts/best.pt \
   --split test \
   --output-dir reports/metrics
 ```
@@ -179,7 +178,7 @@ benchmark output reference.
 
 ```bash
 uv run filler-infer-file \
-  --model models/filler_cnn.pt \
+  --model reports/runs/<run-id>/artifacts/best.pt \
   --wav path/to/audio.wav
 ```
 
@@ -189,7 +188,7 @@ File inference uses the same 1 second window and hop logic as live inference, an
 
 ```bash
 uv run filler-infer-live \
-  --model models/longer_filler_cnn.pt \
+  --model reports/runs/<run-id>/artifacts/best.pt \
   --listen-host 0.0.0.0 \
   --listen-port 5005 \
   --feedback-url udp://192.168.4.1:5006
@@ -207,7 +206,7 @@ src/filler_classify/   Python package
 tests/                 Unit tests
 data/raw/              Local dataset, gitignored
 data/processed/        Generated manifests/features, gitignored
-models/                Generated model artifacts, gitignored
-reports/               Generated metrics and figures
+reports/runs/          Standalone training runs and model artifacts
+reports/benchmarks/    Benchmark runs, model artifacts, metrics, and plots
 firmware/              Pico firmware and firmware-specific setup notes
 ```
