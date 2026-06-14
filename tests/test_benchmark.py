@@ -9,6 +9,7 @@ from filler_classify.benchmark import (
     Annotation,
     WindowResult,
     event_metrics,
+    event_threshold_sweep,
     parse_args,
     require_matplotlib,
     run_benchmark,
@@ -117,6 +118,32 @@ def test_event_metrics_matches_each_ground_truth_event_once() -> None:
     assert metrics["recall"] == pytest.approx(1 / 2)
 
 
+def test_event_threshold_sweep_uses_cooldown_and_event_matching() -> None:
+    windows = [
+        WindowResult("ep", 9.5, "filler", "Uh", 0.7, "filler"),
+        WindowResult("ep", 10.0, "filler", "Uh", 0.9, "filler"),
+        WindowResult("ep", 30.0, "background", "background", 0.8, "filler"),
+    ]
+    ground_truth = {
+        "ep": [Annotation("ep", "test", 10.0, 10.4, "Uh", "filler", "Uh")]
+    }
+
+    rows = event_threshold_sweep(
+        windows,
+        [0.75],
+        ground_truth,
+        cooldown_seconds=1.0,
+        tolerance_seconds=0.5,
+        evaluated_episodes={"ep"},
+        evaluated_hours=1.0,
+    )
+
+    assert rows[0]["true_positives"] == 1
+    assert rows[0]["false_positives"] == 1
+    assert rows[0]["false_negatives"] == 0
+    assert rows[0]["precision"] == pytest.approx(0.5)
+
+
 def test_source_breakdown_keeps_background_and_source_groups() -> None:
     windows = [
         WindowResult("ep", 0.0, "filler", "Uh", 0.9, "filler"),
@@ -162,6 +189,7 @@ def test_benchmark_passes_training_settings_to_each_seed(monkeypatch, tmp_path) 
     def fake_live(**_kwargs):
         return {
             "threshold_sweep": [],
+            "event_threshold_sweep": [],
             "source_breakdown": [],
             "runtime": [{"windows": 2, "inference_seconds": 1.0}],
             "matched_events": [],
@@ -257,3 +285,110 @@ def test_benchmark_passes_training_settings_to_each_seed(monkeypatch, tmp_path) 
     assert aggregate[0]["variant"] == "baseline3"
     assert aggregate[0]["seeds"] == 2
     assert aggregate[0]["validation_filler_f1_mean"] == 0.7
+
+
+def test_benchmark_can_reuse_existing_models_without_training(monkeypatch, tmp_path) -> None:
+    source_run = tmp_path / "source"
+    source_variant = source_run / "variants" / "baseline3"
+    (source_variant / "artifacts").mkdir(parents=True)
+    (source_variant / "artifacts" / "best.pt").write_text("model", encoding="utf-8")
+    (source_variant / "metrics").mkdir()
+    (source_variant / "metrics" / "history.json").write_text("[]", encoding="utf-8")
+    (source_run / "config.json").write_text(
+        json.dumps({"seeds": [42], "seed": 42}),
+        encoding="utf-8",
+    )
+    (source_variant / "summary.json").write_text(
+        json.dumps(
+            {
+                "train_rows": 10,
+                "validation_rows": 4,
+                "epochs_completed": 2,
+                "best_epoch": 1,
+                "stopped_early": True,
+                "validation_filler_f1": 0.7,
+                "validation_accuracy": 0.8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("header\n", encoding="utf-8")
+
+    train_calls = []
+
+    def fake_train(*_args, **_kwargs):
+        train_calls.append(True)
+        raise AssertionError("reuse run must not train")
+
+    def fake_live(**kwargs):
+        assert kwargs["model_path"] == source_variant / "artifacts" / "best.pt"
+        return {
+            "threshold_sweep": [],
+            "event_threshold_sweep": [],
+            "source_breakdown": [],
+            "runtime": [{"windows": 2, "inference_seconds": 1.0}],
+            "matched_events": [],
+            "window_confusion": [[1, 0], [0, 1]],
+            "window_metrics": {
+                "accuracy": 1.0,
+                "per_class": {
+                    "filler": {
+                        "precision": 1.0,
+                        "recall": 1.0,
+                        "f1": 1.0,
+                    }
+                },
+            },
+            "event_metrics": {
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0,
+                "false_positives_per_hour": 0.0,
+                "true_positives": 1,
+                "false_positives": 0,
+                "false_negatives": 0,
+            },
+            "evaluated_audio_seconds": 1.0,
+            "window_count": 2,
+        }
+
+    monkeypatch.setattr("filler_classify.benchmark.ensure_manifest", lambda *_args: None)
+    monkeypatch.setattr("filler_classify.benchmark.read_annotations", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        "filler_classify.benchmark.architecture_summary",
+        lambda variant: {
+            "variant": variant,
+            "labels": ["filler", "speech", "noise"],
+            "input_shape": [1, 1, 64, 98],
+            "trainable_parameters": 1,
+        },
+    )
+    monkeypatch.setattr("filler_classify.benchmark.train", fake_train)
+    monkeypatch.setattr("filler_classify.benchmark.evaluate_variant_live", fake_live)
+
+    args = parse_args(
+        [
+            "--dataset-root",
+            str(tmp_path),
+            "--manifest",
+            str(manifest),
+            "--output-root",
+            str(tmp_path / "reports"),
+            "--run-name",
+            "rebench",
+            "--variants",
+            "baseline3",
+            "--reuse-run",
+            str(source_run),
+            "--skip-plots",
+        ]
+    )
+
+    run_dir = run_benchmark(args)
+
+    assert train_calls == []
+    summary = json.loads((run_dir / "summary_metrics.json").read_text(encoding="utf-8"))
+    assert summary[0]["seed"] == 42
+    assert summary[0]["validation_filler_f1"] == 0.7
+    assert summary[0]["event_filler_f1"] == 1.0

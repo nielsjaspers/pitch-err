@@ -297,6 +297,45 @@ def threshold_sweep(
     return rows
 
 
+def event_threshold_sweep(
+    windows: list[WindowResult],
+    thresholds: list[float],
+    ground_truth: dict[str, list[Annotation]],
+    *,
+    cooldown_seconds: float,
+    tolerance_seconds: float,
+    evaluated_episodes: set[str],
+    evaluated_hours: float,
+) -> list[dict[str, float]]:
+    rows: list[dict[str, float]] = []
+    for threshold in thresholds:
+        predicted_events = events_from_windows(
+            windows,
+            threshold=threshold,
+            cooldown_seconds=cooldown_seconds,
+        )
+        metrics = event_metrics(
+            predicted_events,
+            ground_truth,
+            tolerance_seconds=tolerance_seconds,
+            evaluated_episodes=evaluated_episodes,
+            evaluated_hours=evaluated_hours,
+        )
+        rows.append(
+            {
+                "threshold": threshold,
+                "precision": metrics["precision"],
+                "recall": metrics["recall"],
+                "f1": metrics["f1"],
+                "false_positives_per_hour": metrics["false_positives_per_hour"],
+                "true_positives": metrics["true_positives"],
+                "false_positives": metrics["false_positives"],
+                "false_negatives": metrics["false_negatives"],
+            }
+        )
+    return rows
+
+
 def window_confusion(
     windows: list[WindowResult],
     *,
@@ -447,6 +486,10 @@ def write_confusion_csv(path: Path, confusion: np.ndarray, labels: list[str]) ->
     write_csv(path, rows)
 
 
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def require_matplotlib() -> Any:
     try:
         if "MPLCONFIGDIR" not in os.environ:
@@ -466,10 +509,250 @@ def require_matplotlib() -> Any:
     return plt
 
 
+def _metric_from_summary(result: dict[str, Any], metric: str) -> float:
+    return float(result["summary"][metric])
+
+
+def _source_false_positive_totals(result: dict[str, Any]) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for row in result.get("source_breakdown", []):
+        count = int(row.get("false_positive", 0))
+        if count <= 0:
+            continue
+        label = str(row.get("source_label", "unknown"))
+        totals[label] = totals.get(label, 0) + count
+    return totals
+
+
+def _plot_metric_by_variant(
+    plt: Any,
+    plots_dir: Path,
+    variant_results: list[dict[str, Any]],
+) -> None:
+    metric_names = ["window_filler_f1", "event_filler_f1"]
+    x = np.arange(len(variant_results))
+    width = 0.25
+    plt.figure(figsize=(9, 4))
+    for offset, metric in enumerate(metric_names):
+        values = [_metric_from_summary(result, metric) for result in variant_results]
+        plt.bar(x + (offset - 0.5) * width, values, width, label=metric)
+    plt.xticks(x, [result.get("run_label", result["variant"]) for result in variant_results])
+    plt.ylim(0, 1)
+    plt.ylabel("F1")
+    plt.title("Variant F1 comparison")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plots_dir / "variant_f1_comparison.png", dpi=160)
+    plt.savefig(plots_dir / "variant_f1_comparison.svg")
+    plt.close()
+
+
+def _plot_validation_live_gap(
+    plt: Any,
+    plots_dir: Path,
+    variant_results: list[dict[str, Any]],
+) -> None:
+    labels = [result.get("run_label", result["variant"]) for result in variant_results]
+    metrics = [
+        ("validation_filler_f1", "centered validation"),
+        ("window_filler_f1", "live windows"),
+        ("event_filler_f1", "live events"),
+    ]
+    x = np.arange(len(variant_results))
+    width = 0.22
+    plt.figure(figsize=(9, 4.5))
+    for offset, (metric, label) in enumerate(metrics):
+        values = [_metric_from_summary(result, metric) for result in variant_results]
+        plt.bar(x + (offset - 1) * width, values, width, label=label)
+    plt.xticks(x, labels)
+    plt.ylim(0, 1)
+    plt.ylabel("F1")
+    plt.title("Centered validation vs live-like evaluation")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plots_dir / "validation_live_gap.png", dpi=160)
+    plt.savefig(plots_dir / "validation_live_gap.svg")
+    plt.close()
+
+
+def _plot_event_error_counts(
+    plt: Any,
+    plots_dir: Path,
+    variant_results: list[dict[str, Any]],
+) -> None:
+    labels = [result.get("run_label", result["variant"]) for result in variant_results]
+    true_positives = [
+        int(result["event_metrics"]["true_positives"]) for result in variant_results
+    ]
+    false_positives = [
+        int(result["event_metrics"]["false_positives"]) for result in variant_results
+    ]
+    false_negatives = [
+        int(result["event_metrics"]["false_negatives"]) for result in variant_results
+    ]
+    x = np.arange(len(variant_results))
+    plt.figure(figsize=(9, 4.5))
+    plt.bar(x, true_positives, label="true positives")
+    plt.bar(x, false_positives, bottom=true_positives, label="false positives")
+    bottoms = np.array(true_positives) + np.array(false_positives)
+    plt.bar(x, false_negatives, bottom=bottoms, label="false negatives")
+    plt.xticks(x, labels)
+    plt.ylabel("Events")
+    plt.title("Event detection counts at selected threshold")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plots_dir / "event_error_counts.png", dpi=160)
+    plt.savefig(plots_dir / "event_error_counts.svg")
+    plt.close()
+
+
+def _plot_event_threshold_curves(
+    plt: Any,
+    plots_dir: Path,
+    variant_results: list[dict[str, Any]],
+) -> None:
+    plt.figure(figsize=(8, 4.5))
+    for result in variant_results:
+        label = result.get("run_label", result["variant"])
+        sweep = result.get("event_threshold_sweep", [])
+        if not sweep:
+            continue
+        plt.plot(
+            [row["threshold"] for row in sweep],
+            [row["f1"] for row in sweep],
+            marker="o",
+            label=label,
+        )
+    plt.xlabel("Filler threshold")
+    plt.ylabel("Event F1")
+    plt.ylim(0, 1)
+    plt.title("Event F1 by threshold")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plots_dir / "event_threshold_f1.png", dpi=160)
+    plt.savefig(plots_dir / "event_threshold_f1.svg")
+    plt.close()
+
+    plt.figure(figsize=(7, 5))
+    for result in variant_results:
+        label = result.get("run_label", result["variant"])
+        sweep = result.get("event_threshold_sweep", [])
+        if not sweep:
+            continue
+        plt.plot(
+            [row["recall"] for row in sweep],
+            [row["precision"] for row in sweep],
+            marker="o",
+            label=label,
+        )
+    plt.xlabel("Event recall")
+    plt.ylabel("Event precision")
+    plt.xlim(0, 1)
+    plt.ylim(0, 1)
+    plt.title("Event precision-recall tradeoff")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plots_dir / "event_precision_recall_tradeoff.png", dpi=160)
+    plt.savefig(plots_dir / "event_precision_recall_tradeoff.svg")
+    plt.close()
+
+
+def _plot_source_false_positives(
+    plt: Any,
+    plots_dir: Path,
+    variant_results: list[dict[str, Any]],
+) -> None:
+    labels = [result.get("run_label", result["variant"]) for result in variant_results]
+    totals_by_result = [_source_false_positive_totals(result) for result in variant_results]
+    ranked_sources = Counter()
+    for totals in totals_by_result:
+        ranked_sources.update(totals)
+    sources = [source for source, _count in ranked_sources.most_common(4)]
+    if not sources:
+        return
+    x = np.arange(len(variant_results))
+    bottoms = np.zeros(len(variant_results), dtype=np.int64)
+    plt.figure(figsize=(9, 4.5))
+    for source in sources:
+        values = np.array([totals.get(source, 0) for totals in totals_by_result])
+        plt.bar(x, values, bottom=bottoms, label=source)
+        bottoms += values
+    other_values = np.array(
+        [
+            sum(count for source, count in totals.items() if source not in sources)
+            for totals in totals_by_result
+        ]
+    )
+    if np.any(other_values):
+        plt.bar(x, other_values, bottom=bottoms, label="other")
+    plt.xticks(x, labels)
+    plt.ylabel("False-positive windows")
+    plt.title("Window false positives by source label")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plots_dir / "source_false_positives.png", dpi=160)
+    plt.savefig(plots_dir / "source_false_positives.svg")
+    plt.close()
+
+
+def _plot_tradeoff_scatters(
+    plt: Any,
+    plots_dir: Path,
+    variant_results: list[dict[str, Any]],
+    architecture_rows: list[dict[str, Any]],
+) -> None:
+    parameter_counts = {
+        row["variant"]: int(row["trainable_parameters"]) for row in architecture_rows
+    }
+    labels = [result.get("run_label", result["variant"]) for result in variant_results]
+
+    plt.figure(figsize=(7, 4.5))
+    for label, result in zip(labels, variant_results):
+        plt.scatter(
+            _metric_from_summary(result, "windows_per_second"),
+            _metric_from_summary(result, "event_filler_f1"),
+            s=80,
+        )
+        plt.annotate(label, xy=(
+            _metric_from_summary(result, "windows_per_second"),
+            _metric_from_summary(result, "event_filler_f1"),
+        ), xytext=(5, 5), textcoords="offset points")
+    plt.xlabel("Windows per second")
+    plt.ylabel("Event F1")
+    plt.ylim(0, 1)
+    plt.title("Inference speed vs event quality")
+    plt.tight_layout()
+    plt.savefig(plots_dir / "speed_vs_event_f1.png", dpi=160)
+    plt.savefig(plots_dir / "speed_vs_event_f1.svg")
+    plt.close()
+
+    plt.figure(figsize=(7, 4.5))
+    for label, result in zip(labels, variant_results):
+        params = parameter_counts.get(result["variant"])
+        if params is None:
+            continue
+        plt.scatter(params, _metric_from_summary(result, "event_filler_f1"), s=80)
+        plt.annotate(
+            label,
+            xy=(params, _metric_from_summary(result, "event_filler_f1")),
+            xytext=(5, 5),
+            textcoords="offset points",
+        )
+    plt.xlabel("Trainable parameters")
+    plt.ylabel("Event F1")
+    plt.ylim(0, 1)
+    plt.title("Model size vs event quality")
+    plt.tight_layout()
+    plt.savefig(plots_dir / "model_size_vs_event_f1.png", dpi=160)
+    plt.savefig(plots_dir / "model_size_vs_event_f1.svg")
+    plt.close()
+
+
 def plot_outputs(
     run_dir: Path,
     variant_results: list[dict[str, Any]],
     distribution_rows: list[dict[str, Any]],
+    architecture_rows: list[dict[str, Any]],
 ) -> None:
     plt = require_matplotlib()
     plots_dir = run_dir / "plots"
@@ -534,22 +817,12 @@ def plot_outputs(
         plt.savefig(plots_dir / f"{label}_threshold_sweep.svg")
         plt.close()
 
-    metric_names = ["window_filler_f1", "event_filler_f1"]
-    x = np.arange(len(variant_results))
-    width = 0.25
-    plt.figure(figsize=(9, 4))
-    for offset, metric in enumerate(metric_names):
-        values = [result["summary"][metric] for result in variant_results]
-        plt.bar(x + (offset - 0.5) * width, values, width, label=metric)
-    plt.xticks(x, [result.get("run_label", result["variant"]) for result in variant_results])
-    plt.ylim(0, 1)
-    plt.ylabel("F1")
-    plt.title("Variant F1 comparison")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(plots_dir / "variant_f1_comparison.png", dpi=160)
-    plt.savefig(plots_dir / "variant_f1_comparison.svg")
-    plt.close()
+    _plot_metric_by_variant(plt, plots_dir, variant_results)
+    _plot_validation_live_gap(plt, plots_dir, variant_results)
+    _plot_event_error_counts(plt, plots_dir, variant_results)
+    _plot_event_threshold_curves(plt, plots_dir, variant_results)
+    _plot_source_false_positives(plt, plots_dir, variant_results)
+    _plot_tradeoff_scatters(plt, plots_dir, variant_results, architecture_rows)
 
     plt.figure(figsize=(7, 4))
     plt.bar(
@@ -652,6 +925,15 @@ def evaluate_variant_live(
     evaluated_hours = evaluated_seconds / 3600.0
     confusion, window_metrics = window_confusion(all_windows, threshold=threshold)
     sweep = threshold_sweep(all_windows, thresholds, evaluated_hours=evaluated_hours)
+    event_sweep = event_threshold_sweep(
+        all_windows,
+        thresholds,
+        annotations_by_episode,
+        cooldown_seconds=cooldown_seconds,
+        tolerance_seconds=event_tolerance_seconds,
+        evaluated_episodes=evaluated_episode_names,
+        evaluated_hours=evaluated_hours,
+    )
     predicted_events = events_from_windows(
         all_windows,
         threshold=threshold,
@@ -673,6 +955,7 @@ def evaluate_variant_live(
         "window_confusion": confusion.tolist(),
         "window_metrics": window_metrics,
         "threshold_sweep": sweep,
+        "event_threshold_sweep": event_sweep,
         "event_metrics": {
             key: value for key, value in event_report.items() if key != "matched_events"
         },
@@ -720,6 +1003,13 @@ def _variant_seed_dir(run_dir: Path, variant: str, seed: int, *, multi_seed: boo
     return variant_dir
 
 
+def _source_variant_seed_dir(source_run: Path, variant: str, seed: int) -> Path:
+    seeded_dir = source_run / "variants" / variant / f"seed-{seed}"
+    if seeded_dir.exists():
+        return seeded_dir
+    return source_run / "variants" / variant
+
+
 def _run_label(variant: str, seed: int, *, multi_seed: bool) -> str:
     if multi_seed:
         return f"{variant}_seed{seed}"
@@ -752,57 +1042,277 @@ def apply_profile(args: argparse.Namespace, provided_options: set[str]) -> argpa
     return args
 
 
+def _write_live_outputs(variant_dir: Path, live: dict[str, Any]) -> None:
+    variant_dir.mkdir(parents=True, exist_ok=True)
+    write_json(variant_dir / "live_metrics.json", live)
+    write_csv(variant_dir / "threshold_sweep.csv", live["threshold_sweep"])
+    write_csv(variant_dir / "event_threshold_sweep.csv", live["event_threshold_sweep"])
+    write_csv(variant_dir / "source_breakdown.csv", live["source_breakdown"])
+    write_csv(variant_dir / "runtime.csv", live["runtime"])
+    write_csv(variant_dir / "matched_events.csv", live["matched_events"])
+    write_confusion_csv(
+        variant_dir / "live_confusion.csv",
+        np.array(live["window_confusion"], dtype=np.int64),
+        ["non_filler", "filler"],
+    )
+
+
+def _summary_from_live(
+    *,
+    base_summary: dict[str, Any],
+    variant: str,
+    seed: int,
+    run_label: str,
+    model_path: Path,
+    live: dict[str, Any],
+) -> dict[str, Any]:
+    summary = {
+        key: value
+        for key, value in base_summary.items()
+        if key
+        not in {
+            "window_filler_precision",
+            "window_filler_recall",
+            "window_filler_f1",
+            "event_filler_precision",
+            "event_filler_recall",
+            "event_filler_f1",
+            "event_false_positives_per_hour",
+            "windows_per_second",
+            "evaluated_audio_seconds",
+            "window_count",
+            "model_path",
+            "run_label",
+            "seed",
+            "variant",
+        }
+    }
+    summary.update(
+        {
+            "variant": variant,
+            "seed": seed,
+            "run_label": run_label,
+            "model_path": str(model_path),
+            "window_filler_precision": class_metric(
+                live["window_metrics"], "filler", "precision"
+            ),
+            "window_filler_recall": class_metric(live["window_metrics"], "filler", "recall"),
+            "window_filler_f1": class_metric(live["window_metrics"], "filler", "f1"),
+            "event_filler_precision": live["event_metrics"]["precision"],
+            "event_filler_recall": live["event_metrics"]["recall"],
+            "event_filler_f1": live["event_metrics"]["f1"],
+            "event_false_positives_per_hour": live["event_metrics"][
+                "false_positives_per_hour"
+            ],
+            "windows_per_second": sum(row["windows"] for row in live["runtime"])
+            / max(sum(row["inference_seconds"] for row in live["runtime"]), 1e-12),
+            "evaluated_audio_seconds": live["evaluated_audio_seconds"],
+            "window_count": live["window_count"],
+        }
+    )
+    return summary
+
+
+def _variant_result(
+    *,
+    variant: str,
+    run_label: str,
+    history: list[dict[str, Any]],
+    live: dict[str, Any],
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "variant": variant,
+        "run_label": run_label,
+        "history": history,
+        "threshold_sweep": live["threshold_sweep"],
+        "event_threshold_sweep": live["event_threshold_sweep"],
+        "event_metrics": live["event_metrics"],
+        "source_breakdown": live["source_breakdown"],
+        "window_confusion": live["window_confusion"],
+        "summary": summary,
+    }
+
+
+def _seeds_for_run(args: argparse.Namespace, source_config: dict[str, Any] | None) -> list[int]:
+    if "seeds" in args.provided_options:
+        return list(args.seeds or [])
+    if "seed" in args.provided_options:
+        return [args.seed]
+    if source_config is not None:
+        source_seeds = source_config.get("seeds")
+        if source_seeds:
+            return [int(seed) for seed in source_seeds]
+        if source_config.get("seed") is not None:
+            return [int(source_config["seed"])]
+    return args.seeds or [args.seed]
+
+
+def _arg_or_source(
+    args: argparse.Namespace,
+    source_config: dict[str, Any] | None,
+    *,
+    option: str,
+    attr: str,
+    source_key: str,
+    convert: Any | None = None,
+) -> Any:
+    if option in args.provided_options or source_config is None or source_key not in source_config:
+        return getattr(args, attr)
+    value = source_config[source_key]
+    if convert is not None and value is not None:
+        return convert(value)
+    return value
+
+
 def run_benchmark(args: argparse.Namespace) -> Path:
     if not args.skip_plots:
         require_matplotlib()
 
-    mode = args.mode
-    epochs = args.epochs if args.epochs is not None else (1 if mode == "smoke" else 20)
-    train_limit = (
-        args.train_limit if args.train_limit is not None else (96 if mode == "smoke" else None)
+    source_config = None
+    if args.reuse_run is not None:
+        source_config = read_json(args.reuse_run / "config.json")
+
+    mode = _arg_or_source(
+        args,
+        source_config,
+        option="mode",
+        attr="mode",
+        source_key="mode",
     )
-    validation_limit = (
-        args.validation_limit
-        if args.validation_limit is not None
-        else (48 if mode == "smoke" else None)
+    epochs = _arg_or_source(
+        args,
+        source_config,
+        option="epochs",
+        attr="epochs",
+        source_key="epochs",
     )
-    episode_limit = (
-        args.eval_episode_limit
-        if args.eval_episode_limit is not None
-        else (1 if mode == "smoke" else None)
+    epochs = epochs if epochs is not None else (1 if mode == "smoke" else 20)
+    train_limit_value = _arg_or_source(
+        args,
+        source_config,
+        option="train-limit",
+        attr="train_limit",
+        source_key="train_limit",
     )
-    max_windows = (
-        args.eval_window_limit
-        if args.eval_window_limit is not None
-        else (80 if mode == "smoke" else None)
+    train_limit = train_limit_value if train_limit_value is not None else (
+        96 if mode == "smoke" else None
+    )
+    validation_limit_value = _arg_or_source(
+        args,
+        source_config,
+        option="validation-limit",
+        attr="validation_limit",
+        source_key="validation_limit",
+    )
+    validation_limit = validation_limit_value if validation_limit_value is not None else (
+        48 if mode == "smoke" else None
+    )
+    episode_limit_value = _arg_or_source(
+        args,
+        source_config,
+        option="eval-episode-limit",
+        attr="eval_episode_limit",
+        source_key="episode_limit",
+    )
+    episode_limit = episode_limit_value if episode_limit_value is not None else (
+        1 if mode == "smoke" else None
+    )
+    max_windows_value = _arg_or_source(
+        args,
+        source_config,
+        option="eval-window-limit",
+        attr="eval_window_limit",
+        source_key="eval_window_limit",
+    )
+    max_windows = max_windows_value if max_windows_value is not None else (
+        80 if mode == "smoke" else None
     )
     run_id = args.run_name or f"{datetime.now():%Y%m%d-%H%M%S}_{mode}_benchmark"
     run_dir = unique_run_dir(args.output_root, run_id)
     run_dir.mkdir(parents=True, exist_ok=False)
-    ensure_manifest(args.manifest, args.dataset_root)
+    manifest = _arg_or_source(
+        args,
+        source_config,
+        option="manifest",
+        attr="manifest",
+        source_key="manifest",
+        convert=Path,
+    )
+    dataset_root = _arg_or_source(
+        args,
+        source_config,
+        option="dataset-root",
+        attr="dataset_root",
+        source_key="dataset_root",
+        convert=Path,
+    )
+    eval_split = _arg_or_source(
+        args,
+        source_config,
+        option="eval-split",
+        attr="eval_split",
+        source_key="split",
+    )
+    filler_threshold = _arg_or_source(
+        args,
+        source_config,
+        option="filler-threshold",
+        attr="filler_threshold",
+        source_key="threshold",
+    )
+    hop_seconds = _arg_or_source(
+        args,
+        source_config,
+        option="hop-seconds",
+        attr="hop_seconds",
+        source_key="hop_seconds",
+    )
+    cooldown_seconds = _arg_or_source(
+        args,
+        source_config,
+        option="cooldown-seconds",
+        attr="cooldown_seconds",
+        source_key="cooldown_seconds",
+    )
+    event_tolerance_seconds = _arg_or_source(
+        args,
+        source_config,
+        option="event-tolerance-seconds",
+        attr="event_tolerance_seconds",
+        source_key="event_tolerance_seconds",
+    )
+    ensure_manifest(manifest, dataset_root)
 
-    thresholds = args.thresholds or default_thresholds()
-    seeds = args.seeds or [args.seed]
+    thresholds = _arg_or_source(
+        args,
+        source_config,
+        option="thresholds",
+        attr="thresholds",
+        source_key="thresholds",
+    ) or default_thresholds()
+    seeds = _seeds_for_run(args, source_config)
     multi_seed = len(seeds) > 1
     config = {
         "command": " ".join(sys.argv),
+        "reuse_run": str(args.reuse_run) if args.reuse_run is not None else None,
         "profile": args.profile,
         "mode": mode,
-        "manifest": str(args.manifest),
-        "manifest_sha256": file_sha256(args.manifest),
-        "dataset_root": str(args.dataset_root),
-        "split": args.eval_split,
+        "manifest": str(manifest),
+        "manifest_sha256": file_sha256(manifest),
+        "dataset_root": str(dataset_root),
+        "split": eval_split,
         "variants": args.variants,
         "epochs": epochs,
         "train_limit": train_limit,
         "validation_limit": validation_limit,
         "episode_limit": episode_limit,
         "eval_window_limit": max_windows,
-        "threshold": args.filler_threshold,
+        "threshold": filler_threshold,
         "thresholds": thresholds,
-        "hop_seconds": args.hop_seconds,
-        "cooldown_seconds": args.cooldown_seconds,
-        "event_tolerance_seconds": args.event_tolerance_seconds,
+        "hop_seconds": hop_seconds,
+        "cooldown_seconds": cooldown_seconds,
+        "event_tolerance_seconds": event_tolerance_seconds,
         "seed": args.seed,
         "seeds": seeds,
         "batch_size": args.batch_size,
@@ -821,7 +1331,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
 
     distribution = Counter(
         annotation.source_label
-        for annotation in read_annotations(args.dataset_root, split=args.eval_split)
+        for annotation in read_annotations(dataset_root, split=eval_split)
         if annotation.target_label is not None
     )
     distribution_rows = [
@@ -848,100 +1358,91 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     for variant in args.variants:
         for seed in seeds:
             variant_dir = _variant_seed_dir(run_dir, variant, seed, multi_seed=multi_seed)
-            model_path = variant_dir / "artifacts" / "best.pt"
             model_name = f"filler-{variant}"
             run_label = _run_label(variant, seed, multi_seed=multi_seed)
-            result = train(
-                args.manifest,
-                model_path,
-                limit=train_limit,
-                validation_limit=validation_limit,
-                epochs=epochs,
-                batch_size=args.batch_size,
-                learning_rate=args.learning_rate,
-                optimizer_name=args.optimizer,
-                weight_decay=args.weight_decay,
-                lr_scheduler=args.lr_scheduler,
-                lr_scheduler_patience=args.lr_patience,
-                lr_scheduler_factor=args.lr_factor,
-                min_lr=args.min_lr,
-                seed=seed,
-                feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
-                run_dir=variant_dir,
-                run_id=run_label,
-                purpose=f"benchmark-{mode}",
-                dataset_name="PodcastFillers",
-                dataset_scope=f"{mode}-clips",
-                model_name=model_name,
-                model_variant=variant,
-                notes=f"Benchmark suite run at {run_dir}",
-                progress=args.progress,
-                device=args.device,
-                early_stopping_patience=args.early_stopping_patience,
-                early_stopping_min_delta=args.min_delta,
-            )
+            if args.reuse_run is None:
+                model_path = variant_dir / "artifacts" / "best.pt"
+                result = train(
+                    manifest,
+                    model_path,
+                    limit=train_limit,
+                    validation_limit=validation_limit,
+                    epochs=epochs,
+                    batch_size=args.batch_size,
+                    learning_rate=args.learning_rate,
+                    optimizer_name=args.optimizer,
+                    weight_decay=args.weight_decay,
+                    lr_scheduler=args.lr_scheduler,
+                    lr_scheduler_patience=args.lr_patience,
+                    lr_scheduler_factor=args.lr_factor,
+                    min_lr=args.min_lr,
+                    seed=seed,
+                    feature_cache_dir=None if args.no_feature_cache else args.feature_cache_dir,
+                    run_dir=variant_dir,
+                    run_id=run_label,
+                    purpose=f"benchmark-{mode}",
+                    dataset_name="PodcastFillers",
+                    dataset_scope=f"{mode}-clips",
+                    model_name=model_name,
+                    model_variant=variant,
+                    notes=f"Benchmark suite run at {run_dir}",
+                    progress=args.progress,
+                    device=args.device,
+                    early_stopping_patience=args.early_stopping_patience,
+                    early_stopping_min_delta=args.min_delta,
+                )
+                history = result.history
+                base_summary = {
+                    "train_rows": result.train_rows,
+                    "validation_rows": result.validation_rows,
+                    "epochs_completed": result.epochs_completed,
+                    "best_epoch": result.best_epoch,
+                    "stopped_early": result.stopped_early,
+                    "validation_filler_f1": class_metric(result.best_metrics, "filler", "f1"),
+                    "validation_accuracy": result.best_metrics["accuracy"],
+                }
+            else:
+                source_variant_dir = _source_variant_seed_dir(args.reuse_run, variant, seed)
+                model_path = source_variant_dir / "artifacts" / "best.pt"
+                if not model_path.exists():
+                    raise FileNotFoundError(f"Missing reusable model artifact: {model_path}")
+                source_summary_path = source_variant_dir / "summary.json"
+                if not source_summary_path.exists():
+                    raise FileNotFoundError(f"Missing reusable summary: {source_summary_path}")
+                base_summary = read_json(source_summary_path)
+                history_path = source_variant_dir / "metrics" / "history.json"
+                history = read_json(history_path) if history_path.exists() else []
+
             live = evaluate_variant_live(
                 model_path=model_path,
-                dataset_root=args.dataset_root,
-                split=args.eval_split,
-                threshold=args.filler_threshold,
+                dataset_root=dataset_root,
+                split=eval_split,
+                threshold=filler_threshold,
                 thresholds=thresholds,
-                hop_seconds=args.hop_seconds,
-                cooldown_seconds=args.cooldown_seconds,
-                event_tolerance_seconds=args.event_tolerance_seconds,
+                hop_seconds=hop_seconds,
+                cooldown_seconds=cooldown_seconds,
+                event_tolerance_seconds=event_tolerance_seconds,
                 episode_limit=episode_limit,
                 max_windows=max_windows,
             )
-            variant_dir.mkdir(parents=True, exist_ok=True)
-            write_json(variant_dir / "live_metrics.json", live)
-            write_csv(variant_dir / "threshold_sweep.csv", live["threshold_sweep"])
-            write_csv(variant_dir / "source_breakdown.csv", live["source_breakdown"])
-            write_csv(variant_dir / "runtime.csv", live["runtime"])
-            write_csv(variant_dir / "matched_events.csv", live["matched_events"])
-            write_confusion_csv(
-                variant_dir / "live_confusion.csv",
-                np.array(live["window_confusion"], dtype=np.int64),
-                ["non_filler", "filler"],
+            _write_live_outputs(variant_dir, live)
+            summary = _summary_from_live(
+                base_summary=base_summary,
+                variant=variant,
+                seed=seed,
+                run_label=run_label,
+                model_path=model_path,
+                live=live,
             )
-
-            summary = {
-                "variant": variant,
-                "seed": seed,
-                "run_label": run_label,
-                "model_path": str(model_path),
-                "train_rows": result.train_rows,
-                "validation_rows": result.validation_rows,
-                "epochs_completed": result.epochs_completed,
-                "best_epoch": result.best_epoch,
-                "stopped_early": result.stopped_early,
-                "validation_filler_f1": class_metric(result.best_metrics, "filler", "f1"),
-                "validation_accuracy": result.best_metrics["accuracy"],
-                "window_filler_precision": class_metric(
-                    live["window_metrics"], "filler", "precision"
-                ),
-                "window_filler_recall": class_metric(live["window_metrics"], "filler", "recall"),
-                "window_filler_f1": class_metric(live["window_metrics"], "filler", "f1"),
-                "event_filler_precision": live["event_metrics"]["precision"],
-                "event_filler_recall": live["event_metrics"]["recall"],
-                "event_filler_f1": live["event_metrics"]["f1"],
-                "event_false_positives_per_hour": live["event_metrics"][
-                    "false_positives_per_hour"
-                ],
-                "windows_per_second": sum(row["windows"] for row in live["runtime"])
-                / max(sum(row["inference_seconds"] for row in live["runtime"]), 1e-12),
-                "evaluated_audio_seconds": live["evaluated_audio_seconds"],
-                "window_count": live["window_count"],
-            }
             write_json(variant_dir / "summary.json", summary)
             variant_results.append(
-                {
-                    "variant": variant,
-                    "run_label": run_label,
-                    "history": result.history,
-                    "threshold_sweep": live["threshold_sweep"],
-                    "window_confusion": live["window_confusion"],
-                    "summary": summary,
-                }
+                _variant_result(
+                    variant=variant,
+                    run_label=run_label,
+                    history=history,
+                    live=live,
+                    summary=summary,
+                )
             )
 
     summary_rows = [result["summary"] for result in variant_results]
@@ -952,7 +1453,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     write_json(run_dir / "aggregate_metrics.json", aggregate_rows)
     write_json(run_dir / "variant_results.json", variant_results)
     if not args.skip_plots:
-        plot_outputs(run_dir, variant_results, distribution_rows)
+        plot_outputs(run_dir, variant_results, distribution_rows, architecture_rows)
     print(json.dumps({"run_dir": str(run_dir), "variants": args.variants}, indent=2))
     return run_dir
 
@@ -965,6 +1466,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path, default=Paths().manifest)
     parser.add_argument("--output-root", type=Path, default=Path("reports/benchmarks"))
     parser.add_argument("--run-name")
+    parser.add_argument(
+        "--reuse-run",
+        type=Path,
+        help="Evaluate and report from an existing benchmark run without retraining.",
+    )
     parser.add_argument("--profile", choices=PROFILE_CHOICES)
     parser.add_argument("--mode", choices=("smoke", "full"), default="smoke")
     parser.add_argument(
@@ -1018,7 +1524,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--thresholds", type=float, nargs="+")
     parser.add_argument("--skip-plots", action="store_true")
     args = parser.parse_args(argv)
-    return apply_profile(args, _provided_option_names(argv))
+    args.provided_options = _provided_option_names(argv)
+    return apply_profile(args, args.provided_options)
 
 
 def main(argv: list[str] | None = None) -> int:

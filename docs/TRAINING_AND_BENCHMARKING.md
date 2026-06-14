@@ -290,6 +290,10 @@ Start with these files:
 aggregate_metrics.csv
 summary_metrics.csv
 plots/variant_f1_comparison.png
+plots/validation_live_gap.png
+plots/event_threshold_f1.png
+plots/event_precision_recall_tradeoff.png
+plots/source_false_positives.png
 plots/false_positives_per_hour.png
 ```
 
@@ -311,6 +315,8 @@ threshold changes:
 ```text
 variants/<variant>/threshold_sweep.csv
 variants/<variant>/seed-<seed>/threshold_sweep.csv
+variants/<variant>/event_threshold_sweep.csv
+variants/<variant>/seed-<seed>/event_threshold_sweep.csv
 ```
 
 For live use, a model with slightly lower recall and far fewer false positives
@@ -341,6 +347,15 @@ uv run --extra train filler-benchmark \
   --profile report \
   --run-name report-X-epochs \
   --epochs X
+```
+
+Rerun live-like evaluation and regenerate plots from an existing benchmark run
+without retraining:
+
+```bash
+uv run --extra train filler-benchmark \
+  --reuse-run reports/benchmarks/final-v1-02 \
+  --run-name final-v1-02-rebench
 ```
 
 Run only `strong_cnn` while debugging:

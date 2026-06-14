@@ -78,6 +78,21 @@ uv run --extra train filler-benchmark \
   --epochs 30
 ```
 
+## Re-evaluate existing models
+
+Use `--reuse-run` when the models are already trained and you only want to rerun
+live-like evaluation, threshold sweeps, CSV output, and plots:
+
+```bash
+uv run --extra train filler-benchmark \
+  --reuse-run reports/benchmarks/final-v1-02 \
+  --run-name final-v1-02-rebench
+```
+
+This does not retrain models. It reads each variant's `artifacts/best.pt`,
+training history, and summary from the source run, then writes a fresh benchmark
+report under `reports/benchmarks/<run-name>/`.
+
 ## Outputs
 
 Each run writes to `reports/benchmarks/<run-id>/`, which is ignored by git.
@@ -93,6 +108,7 @@ Important files:
 - `variants/<variant>/seed-<seed>/summary.json`: per-variant headline metrics for a multi-seed run.
 - `variants/<variant>/live_metrics.json` or `variants/<variant>/seed-<seed>/live_metrics.json`: full live-like metric payload.
 - `variants/<variant>/threshold_sweep.csv` or `variants/<variant>/seed-<seed>/threshold_sweep.csv`: precision, recall, F1, and false positives per hour by threshold.
+- `variants/<variant>/event_threshold_sweep.csv` or `variants/<variant>/seed-<seed>/event_threshold_sweep.csv`: event precision, recall, F1, and false positives per hour by threshold after cooldown and event matching.
 - `variants/<variant>/source_breakdown.csv` or `variants/<variant>/seed-<seed>/source_breakdown.csv`: errors by target/source label.
 - `variants/<variant>/runtime.csv` or `variants/<variant>/seed-<seed>/runtime.csv`: throughput and latency measurements per evaluated episode.
 - `plots/*.png` and `plots/*.svg`: report-ready matplotlib figures when plots are enabled.
